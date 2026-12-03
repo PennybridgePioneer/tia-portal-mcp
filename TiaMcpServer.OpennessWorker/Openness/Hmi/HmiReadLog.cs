@@ -1,6 +1,7 @@
 using Siemens.Engineering;
 using TiaMcpServer.Contracts.Hmi;
 using TiaMcpServer.Contracts.Worker;
+using TiaMcpServer.OpennessWorker.Openness.Infrastructure;
 using TiaMcpServer.OpennessWorker.Worker;
 
 namespace TiaMcpServer.OpennessWorker.Openness.Hmi;
@@ -28,7 +29,7 @@ internal sealed class HmiReadLog
     /// Reads something the whole item depends on (a name or a composition); any Openness failure fails the
     /// item as <c>worker_operation_failed</c> naming <paramref name="what"/>.
     /// </summary>
-    public static T Guard<T>(Func<T> read, string what)
+    public static T Guard<T>(Func<T> read, string what, bool describe = false)
     {
         try
         {
@@ -37,7 +38,8 @@ internal sealed class HmiReadLog
         catch (EngineeringException ex)
         {
             throw new WorkerOperationException(
-                WorkerFailureCategories.WorkerOperationFailed, $"{what} could not be read: {ex.Message}");
+                WorkerFailureCategories.WorkerOperationFailed, $"{what} could not be read: {ex.Message}",
+                engineeringError: describe ? WorkerExecution.Describe(ex) : null);
         }
     }
 
@@ -105,8 +107,7 @@ internal sealed class HmiReadLog
     /// or <see cref="EngineeringNotSupportedException"/>; those are recoverable per property. Anything else
     /// (a disposed object after the Portal died, a security failure) fails the whole item.
     /// </summary>
-    public static bool IsRecoverable(Exception ex)
-        => ex is EngineeringTargetInvocationException or EngineeringNotSupportedException;
+    public static bool IsRecoverable(Exception ex) => OpennessExceptions.IsRecoverablePropertyFailure(ex);
 
     /// <summary>Records a recoverable failure; rethrows anything else as <c>worker_operation_failed</c>.</summary>
     public void Recover(EngineeringException ex, string message)

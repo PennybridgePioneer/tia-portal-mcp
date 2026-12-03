@@ -122,12 +122,44 @@ CI collects coverage, then enforces an 80% scoped line-coverage threshold locall
 
 ```powershell
 $results = Join-Path 'TestResults' ('local-' + (Get-Date -Format 'yyyyMMdd-HHmmss'))
-dotnet test TiaMcpServer.Tests/TiaMcpServer.Tests.csproj --collect:"XPlat Code Coverage" --settings TiaMcpServer.Tests/coverage.runsettings --results-directory $results
+dotnet test TiaMcpServer.Tests/TiaMcpServer.Tests.csproj --collect:"XPlat Code Coverage" --settings TiaMcpServer.Tests/coverage.runsettings --results-directory $results --filter "Category!=Packaging"
 $report = Get-ChildItem -LiteralPath $results -Recurse -Filter coverage.cobertura.xml | Select-Object -First 1
 ./scripts/verify-coverage-threshold.ps1 -CoveragePath $report.FullName -MinimumLineRate 0.80
 ```
 
+The packaging tests (`DoctorPackageVerificationScriptTests` and `ReferenceStubVerificationScriptTests`, tagged `Category=Packaging`) are excluded from this run: they exercise MSBuild targets and the verification scripts in child processes and add no coverage. CI runs them in the separate `packaging.yml` workflow, only when a pull request or push to `main` changes a product `.csproj`, `Directory.Build.props`, `global.json`, `scripts/verify-doctor-package.ps1`, `scripts/verify-reference-stubs.ps1`, `reference-stubs/`, or the two test files. When you change those files, run them locally after the solution build:
+
+```powershell
+dotnet test TiaMcpServer.Tests/TiaMcpServer.Tests.csproj --filter "Category=Packaging"
+```
+
 `coverage.runsettings` scopes the Cobertura report to `TiaMcpServer` and `TiaMcpServer.Contracts`; test assemblies, `TiaMcpServer.FakeWorker`, and `TiaMcpServer.OpennessWorker` are excluded. `verify-coverage-threshold.ps1` exits non-zero below the threshold.
+
+## Build and test on Linux or macOS
+
+The server only runs on Windows, but the solution builds with reference stubs and the default
+test suite runs on Linux and macOS, as it does in cloud agent sessions and in the
+`build-and-test-linux` job of the Linux CI workflow (`.github/workflows/linux.yml`). Install the .NET 10 SDK (for example with
+[`dotnet-install.sh`](https://learn.microsoft.com/dotnet/core/tools/dotnet-install-script)
+`--channel 10.0`), then run the same commands as CI:
+
+```bash
+dotnet build TiaMcpServer.slnx -m:1 /p:UseTiaPortalReferenceStubs=true
+dotnet test TiaMcpServer.Tests --no-build --filter "Category!=Packaging"
+```
+
+The SDK supplies the .NET Framework reference assemblies the net48 worker compiles against;
+the worker itself never runs there. Expect skipped tests, each with its reason:
+
+- `Windows-only: <subject>` (`[WindowsFact]`/`[WindowsTheory]`): the test is about Windows
+  itself, such as the registry, SID translation, `cmd.exe`, `where.exe`, mandatory file locks,
+  or the `WindowsPath` parity check against the real Windows `System.IO.Path`.
+- `Requires pwsh: <subject>`: the test runs a repository PowerShell script and `pwsh` is not on
+  `PATH` (GitHub's Ubuntu runners have it).
+
+Engineering paths such as `C:\Projects\Line.ap21` keep their Windows meaning on every OS
+because product code handles them through `WindowsPath` (see
+[ARCHITECTURE](../ARCHITECTURE.md)). Packaging tests stay Windows-only.
 
 ## Run Locally
 

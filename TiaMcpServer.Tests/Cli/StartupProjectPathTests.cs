@@ -9,8 +9,10 @@ public class StartupProjectPathTests
     [InlineData(@"C:\Projects\Line.ap21")]
     [InlineData(@"C:\Projects\Line.AP21")]
     [InlineData(@"C:\Projects\Local.amc21")]
+    [InlineData(@"C:\Projects\Line.ap20")]
+    [InlineData(@"C:\Projects\Local.amc20")]
     [InlineData(@"\\server\share\Line.ap21")]
-    public void Validate_AcceptsAbsoluteAp21OrAmc21(string path)
+    public void Validate_AcceptsAbsoluteSupportedProjectPaths(string path)
     {
         Assert.Null(ConfiguredProjectPath.Validate(path));
     }
@@ -22,11 +24,10 @@ public class StartupProjectPathTests
     [InlineData(@"C:Line.ap21")]
     [InlineData(@"\Projects\Line.ap21")]
     [InlineData(@"C:\Projects\Line.als21")]
-    [InlineData(@"C:\Projects\Line.ap20")]
     [InlineData(@"C:\Projects\Line")]
     public void Validate_RejectsRelativeOrUnsupportedPath(string? path)
     {
-        Assert.Equal("must be an absolute .ap21 or .amc21 engineering path.", ConfiguredProjectPath.Validate(path));
+        Assert.Equal("must be an absolute .ap20, .amc20, .ap21 or .amc21 engineering path.", ConfiguredProjectPath.Validate(path));
     }
 
     [Theory]
@@ -38,7 +39,7 @@ public class StartupProjectPathTests
         var result = await StartupProcess.RunAsync(null, args);
 
         Assert.Equal(1, result.ExitCode);
-        Assert.StartsWith("Error: --project must be an absolute .ap21 or .amc21 engineering path.",
+        Assert.StartsWith("Error: --project must be an absolute .ap20, .amc20, .ap21 or .amc21 engineering path.",
             result.StandardError, StringComparison.Ordinal);
         Assert.Empty(result.StandardOutput);
     }
@@ -54,7 +55,7 @@ public class StartupProjectPathTests
         });
 
         Assert.Equal(1, result.ExitCode);
-        Assert.StartsWith($"Error: {ConfiguredProjectPath.EnvVar} must be an absolute .ap21 or .amc21 engineering path.",
+        Assert.StartsWith($"Error: {ConfiguredProjectPath.EnvVar} must be an absolute .ap20, .amc20, .ap21 or .amc21 engineering path.",
             result.StandardError, StringComparison.Ordinal);
         Assert.Empty(result.StandardOutput);
     }

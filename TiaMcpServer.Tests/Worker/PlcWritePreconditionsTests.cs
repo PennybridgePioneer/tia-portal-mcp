@@ -84,107 +84,127 @@ public sealed class PlcWritePreconditionsTests
         Assert.Contains("hidden", ex.Message);
     }
 
-    // ---- Collisions
+    // ---- Names are Portal's to reject: the first Openness call is the only collision check
 
     [Fact]
-    public void CreateTag_CollidesWithConstantBlockOrSystemBlockCaseInsensitive()
+    public void TagTableAndConstantWrites_ReachPortalEvenWhenAnotherObjectHoldsTheName()
     {
         var (project, plc, table) = Single();
         table.UserConstants.Create("Const");
         plc.BlockGroup.Blocks.Items.Add(new PlcBlock { Name = "Main" });
-        var system = new PlcSystemBlockGroup { Name = "Sys" };
-        system.Blocks.Items.Add(new PlcBlock { Name = "SysBlock" });
-        plc.BlockGroup.SystemBlockGroups.Items.Add(system);
-        var nested = new PlcBlockGroup { Name = "Area" };
-        nested.Blocks.Items.Add(new PlcBlock { Name = "Deep" });
-        plc.BlockGroup.Groups.Items.Add(nested);
-
-        foreach (var name in new[] { "CONST", "main", "sysblock", "DEEP" })
-        {
-            Fails(() => TagMutationService.CreateTag(project, "PLC_1", "Default", null, name, "Bool", null),
-                WorkerFailureCategories.StateChanged);
-        }
-
-        Assert.Empty(table.Tags);
-    }
-
-    [Fact]
-    public void RenameTag_CollidesAcrossTables()
-    {
-        var (project, plc, table) = Single();
-        table.Tags.Create("Motor", "Bool", "%I0.0");
-        plc.TagTableGroup.TagTables.Create("Other").Tags.Create("Valve", "Bool", "%I0.1");
-
-        Fails(() => TagMutationService.UpdateTag(project, "PLC_1", "Default", null, "Motor", "VALVE",
-            null, null, null, null, null), WorkerFailureCategories.StateChanged);
-
-        // Case-only rename of itself is not a collision.
-        TagMutationService.UpdateTag(project, "PLC_1", "Default", null, "Motor", "MOTOR",
-            null, null, null, null, null);
-        Assert.Equal("MOTOR", Assert.Single(table.Tags).Name);
-    }
-
-    [Fact]
-    public void CreateUserConstant_CollidesWithTag()
-    {
-        var (project, plc, table) = Single();
-        plc.TagTableGroup.TagTables.Create("Other").Tags.Create("Motor", "Bool", "%I0.0");
-        Fails(() => TagMutationService.CreateUserConstant(project, "PLC_1", "Default", null, "motor", "Int", "1"),
-            WorkerFailureCategories.StateChanged);
-        Assert.Empty(table.UserConstants);
-    }
-
-    [Fact]
-    public void CreateTagTable_NameTakenInOtherFolderIsStateChanged()
-    {
-        var (project, plc, _) = Single();
         var folder = new PlcTagTableGroup { Name = "Elsewhere" };
         plc.TagTableGroup.Groups.Items.Add(folder);
         folder.TagTables.Create("Shared");
+        table.Tags.Create("Motor", "Bool", "%I0.0");
+        plc.TagTableGroup.TagTables.Create("Other").Tags.Create("Valve", "Bool", "%I0.1");
 
-        Fails(() => TagMutationService.CreateTagTable(project, "PLC_1", "SHARED", null),
-            WorkerFailureCategories.StateChanged);
+        foreach (var name in new[] { "CONST", "main" })
+            TagMutationService.CreateTag(project, "PLC_1", "Default", null, name, "Bool", null);
+        TagMutationService.CreateUserConstant(project, "PLC_1", "Default", null, "motor", "Int", "1");
+        TagMutationService.CreateTagTable(project, "PLC_1", "SHARED", null);
+        TagMutationService.UpdateTag(project, "PLC_1", "Default", null, "Motor", "VALVE", null, null, null, null, null);
+
+        Assert.Equal(new[] { "VALVE", "CONST", "main" }, table.Tags.Select(t => t.Name));
+        Assert.Equal(new[] { "Const", "motor" }, table.UserConstants.Select(c => c.Name));
+        Assert.Contains(plc.TagTableGroup.TagTables, t => t.Name == "SHARED");
     }
 
     // ---- Readability / default table
 
     [Fact]
-    public void UpdateConstant_NullValueRefused()
+    public void UpdateConstant_NullOldValueDoesNotPreventRequestedWrite()
     {
         var (project, _, table) = Single();
         var constant = table.UserConstants.Create("K");
         constant.Value = null!;
-        Fails(() => TagMutationService.UpdateUserConstant(project, "PLC_1", "Default", null, "K", null, "2"),
-            WorkerFailureCategories.WorkerOperationFailed);
-        Fails(() => TagMutationService.DeleteUserConstant(project, "PLC_1", "Default", null, "K"),
-            WorkerFailureCategories.WorkerOperationFailed);
-        Assert.Single(table.UserConstants);
+
+        TagMutationService.UpdateUserConstant(project, "PLC_1", "Default", null, "K", "Int", "2");
+
+        Assert.Equal("2", constant.Value);
+        Assert.Equal("Int", constant.DataTypeName);
     }
 
     [Fact]
-    public void UpdateTag_UnreadableRequestedFlagRefused()
+    public void UpdateConstant_UnreadableOldValueDoesNotPreventRequestedWrite()
+    {
+        var (project, _, table) = Single();
+        var constant = table.UserConstants.Create("K");
+        constant.ValueFailure = new EngineeringException("descriptive old value must not be read");
+
+        TagMutationService.UpdateUserConstant(project, "PLC_1", "Default", null, "K", "Int", "2");
+
+        constant.ValueFailure = null;
+        Assert.Equal("2", constant.Value);
+        Assert.Equal("Int", constant.DataTypeName);
+    }
+
+    [Fact]
+    public void DeleteConstant_NullValueReachesPortal()
+    {
+        var (project, _, table) = Single();
+        table.UserConstants.Create("K").Value = null!;
+
+        TagMutationService.DeleteUserConstant(project, "PLC_1", "Default", null, "K");
+
+        Assert.Empty(table.UserConstants);
+    }
+
+    [Fact]
+    public void UpdateTag_UnreadableRequestedFlagReachesPortal()
     {
         var (project, _, table) = Single();
         var tag = table.Tags.Create("Motor", "Bool", "%I0.0");
         tag.ExternalVisibleFailure = new EngineeringNotSupportedException("no such attribute");
 
-        Fails(() => TagMutationService.UpdateTag(project, "PLC_1", "Default", null, "Motor", null,
-            null, null, null, true, null), WorkerFailureCategories.WorkerOperationFailed);
+        var exception = Record.Exception(() => TagMutationService.UpdateTag(project, "PLC_1", "Default", null, "Motor", null,
+            null, null, null, true, null));
 
-        // A flag that was not requested may stay unreadable.
-        TagMutationService.UpdateTag(project, "PLC_1", "Default", null, "Motor", null,
-            null, null, true, null, null);
-        Assert.True(tag.ExternalAccessible);
+        Assert.Null(exception);
     }
 
     [Fact]
-    public void DeleteDefaultTable_Refused()
+    public void DeleteDefaultTable_ReachesPortal()
     {
         var (project, plc, table) = Single();
         table.IsDefault = true;
-        Fails(() => TagMutationService.DeleteTagTable(project, "PLC_1", "Default", null),
-            WorkerFailureCategories.WorkerOperationFailed);
-        Assert.Single(plc.TagTableGroup.TagTables);
+
+        TagMutationService.DeleteTagTable(project, "PLC_1", "Default", null);
+
+        Assert.Empty(plc.TagTableGroup.TagTables);
+    }
+
+    [Fact]
+    public void UpdateTag_RenameSilentlyIgnoredByPortalIsPostconditionFailedBeforeOtherProperties()
+    {
+        var (project, _, table) = Single();
+        table.Tags.Create("TagA", "Bool", "%I0.0");
+        var tag = table.Tags.Create("TagB", "Bool", "%I0.1");
+        tag.IgnoreNameWrites = true;
+
+        var ex = Fails(() => TagMutationService.UpdateTag(project, "PLC_1", "Default", null, "TagB", "TagA",
+            "Int", "%IW2", true, true, true), WorkerFailureCategories.PostconditionFailed);
+
+        Assert.Contains("'TagB'", ex.Message);
+        Assert.Contains("'TagA'", ex.Message);
+        Assert.Equal("TagB", tag.Name);
+        Assert.Equal("Bool", tag.DataTypeName);
+        Assert.Equal("%I0.1", tag.LogicalAddress);
+        Assert.False(tag.ExternalAccessible);
+        Assert.False(tag.ExternalVisible);
+        Assert.False(tag.ExternalWritable);
+    }
+
+    [Fact]
+    public void UpdateTag_AppliedRenameIsReadBackAndReported()
+    {
+        var (project, _, table) = Single();
+        table.Tags.Create("TagB", "Bool", "%I0.1");
+
+        var result = TagMutationService.UpdateTag(project, "PLC_1", "Default", null, "TagB", "TagC",
+            null, null, null, null, true);
+
+        Assert.Equal("TagC", result.TagName);
+        Assert.True(table.Tags.Single().ExternalWritable);
     }
 
     [Fact]
@@ -209,43 +229,22 @@ public sealed class PlcWritePreconditionsTests
 
     // ---- Blocks and groups
 
-    [Fact]
-    public void CreateBlock_ExistingTargetRefused()
-    {
-        var (project, plc, _) = Single();
-        plc.BlockGroup.Blocks.Items.Add(new FB { Name = "Main" });
-
-        Fails(() => BlockMutationService.CreateBlock(project, "PLC_1/main", "FB", "SCL", null),
-            WorkerFailureCategories.StateChanged);
-
-        Assert.Empty(plc.BlockGroup.Blocks.ImportCalls);
-    }
-
-    [Fact]
-    public void CreateBlock_NameTakenByGroupInSameParentRefused()
-    {
-        var (project, plc, _) = Single();
-        plc.BlockGroup.Groups.Items.Add(new PlcBlockUserGroup { Name = "Main" });
-
-        Fails(() => BlockMutationService.CreateBlock(project, "PLC_1/MAIN", "FB", "SCL", null),
-            WorkerFailureCategories.StateChanged);
-
-        Assert.Empty(plc.BlockGroup.Blocks.ImportCalls);
-    }
-
     [Theory]
     [InlineData("MOTOR")]
     [InlineData("const")]
-    public void CreateBlock_CollidesWithTagOrConstantCaseInsensitive(string name)
+    [InlineData("area")]
+    public void CreateBlock_ReachesPortalEvenWhenAnotherObjectHoldsTheName(string name)
     {
         var (project, plc, table) = Single();
+        plc.BlockGroup.Groups.Items.Add(new PlcBlockUserGroup { Name = "Area" });
         table.Tags.Create("Motor", "Bool", "%I0.0");
         table.UserConstants.Create("Const");
+        Imported(plc, new FB { Name = name, Number = 9 });
 
-        Fails(() => BlockMutationService.CreateBlock(project, "PLC_1/" + name, "FB", "SCL", null),
-            WorkerFailureCategories.StateChanged);
+        BlockMutationService.CreateBlock(project, "PLC_1/" + name, "FB", "SCL", null);
 
-        Assert.Empty(plc.BlockGroup.Blocks.ImportCalls);
+        // The import never overrides: Portal alone decides about an occupied name.
+        Assert.Equal(ImportOptions.None, Assert.Single(plc.BlockGroup.Blocks.ImportCalls));
     }
 
     [Fact]
@@ -293,17 +292,18 @@ public sealed class PlcWritePreconditionsTests
     }
 
     [Fact]
-    public void CreateOb_SingletonTakenSincePlanIsStateChanged()
+    public void CreateOb_OccupiedSingletonReachesNativeImport()
     {
         var (project, plc, _) = Single();
         plc.BlockGroup.Blocks.Items.Add(new OB { Name = "Diag", Number = 82 });
+        Imported(plc, new OB { Name = "NewOb", Number = 82 });
 
-        var ex = Fails(() => BlockMutationService.CreateBlock(project, "PLC_1/NewOb", "OB", "SCL", "DiagnosticErrorInterrupt"),
-            WorkerFailureCategories.StateChanged);
+        var result = BlockMutationService.CreateBlock(project, "PLC_1/NewOb", "OB", "SCL", "DiagnosticErrorInterrupt");
 
-        Assert.Contains("DiagnosticErrorInterrupt", ex.Message);
-        Assert.Contains("82", ex.Message);
-        Assert.Empty(plc.BlockGroup.Blocks.ImportCalls);
+        Assert.Equal(ImportOptions.None, Assert.Single(plc.BlockGroup.Blocks.ImportCalls));
+        Assert.Contains("<Number>82</Number>", Assert.Single(plc.BlockGroup.Blocks.ImportedDocuments));
+        Assert.Equal(82, result.Number);
+        Assert.Equal("DiagnosticErrorInterrupt", result.ObEventClass);
     }
 
     [Fact]
@@ -346,7 +346,7 @@ public sealed class PlcWritePreconditionsTests
     [Theory]
     [InlineData(true)]
     [InlineData(false)]
-    public void CreateBlockGroup_NameTakenInParentRefused(bool takenByBlock)
+    public void CreateBlockGroup_ReachesPortalEvenWhenNameIsTaken(bool takenByBlock)
     {
         var (project, plc, _) = Single();
         if (takenByBlock)
@@ -355,10 +355,9 @@ public sealed class PlcWritePreconditionsTests
             plc.BlockGroup.Groups.Items.Add(new PlcBlockUserGroup { Name = "Area" });
         var before = plc.BlockGroup.Groups.Items.Count;
 
-        Fails(() => BlockMutationService.CreateBlockGroup(project, "PLC_1/AREA"),
-            WorkerFailureCategories.StateChanged);
+        BlockMutationService.CreateBlockGroup(project, "PLC_1/AREA");
 
-        Assert.Equal(before, plc.BlockGroup.Groups.Items.Count);
+        Assert.Equal(before + 1, plc.BlockGroup.Groups.Items.Count);
     }
 
     [Fact]
@@ -370,7 +369,7 @@ public sealed class PlcWritePreconditionsTests
     }
 
     [Fact]
-    public void DeleteBlockGroup_UnreadableDescendantRefused()
+    public void DeleteBlockGroup_UnreadableDescendantDoesNotPreventNativeDelete()
     {
         var (project, plc, _) = Single();
         var area = new PlcBlockUserGroup { Name = "Area" };
@@ -379,11 +378,9 @@ public sealed class PlcWritePreconditionsTests
         area.Groups.Items.Add(nested);
         plc.BlockGroup.Groups.Items.Add(area);
 
-        var ex = Fails(() => BlockMutationService.DeleteBlockGroup(project, "PLC_1/Area"),
-            WorkerFailureCategories.WorkerOperationFailed);
+        BlockMutationService.DeleteBlockGroup(project, "PLC_1/Area");
 
-        Assert.False(area.Deleted);
-        Assert.Contains("unreadable", ex.Message, StringComparison.Ordinal);
+        Assert.True(area.Deleted);
     }
 
     [Fact]
@@ -435,6 +432,39 @@ public sealed class PlcWritePreconditionsTests
         var hash = ContentHashRules.Compute(SourceFormatNames.Xml, "<doc/>");
         PlcWritePreconditions.RequireContentHash(hash, SourceFormatNames.Xml, "<doc/>");
     }
+
+    [Theory]
+    [InlineData("xml")]
+    [InlineData("source")]
+    public void RequireContentHash_EmptyCurrentExportCannotAuthorizeAWrite(string format)
+    {
+        var matchingHash = ContentHashRules.Compute(format, string.Empty);
+
+        Fails(() => PlcWritePreconditions.RequireContentHash(matchingHash, format, string.Empty),
+            WorkerFailureCategories.WorkerOperationFailed);
+    }
+
+    [Theory]
+    [InlineData("xml")]
+    [InlineData("source")]
+    public void RequireContentHash_WhitespaceExportKeepsExistingHashAdmission(string format)
+    {
+        const string exported = " \r\n\t";
+        var matchingHash = ContentHashRules.Compute(format, exported);
+
+        PlcWritePreconditions.RequireContentHash(matchingHash, format, exported);
+    }
+
+    [Fact]
+    public void RequireContentHash_EmptyCurrentExportDoesNotHideMalformedHash()
+        => Fails(() => PlcWritePreconditions.RequireContentHash("not-a-hash", "xml", string.Empty),
+            WorkerFailureCategories.ValidationError);
+
+    [Fact]
+    public void RequireContentHash_EmptyCurrentExportDoesNotHideWrongFormatHash()
+        => Fails(() => PlcWritePreconditions.RequireContentHash(
+            ContentHashRules.Compute("source", string.Empty), "xml", string.Empty),
+            WorkerFailureCategories.ValidationError);
 
     [Fact]
     public void RequireContentHash_DifferentContentIsStateChanged()

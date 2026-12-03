@@ -8,6 +8,29 @@ namespace TiaMcpServer.Tests.Hmi;
 public class HmiWriteCatalogTests
 {
     [Theory]
+    [InlineData("en-us", true)]
+    [InlineData("en", true)]
+    [InlineData("zz-ZZ", true)]
+    [InlineData("", false)]
+    [InlineData(" ", false)]
+    [InlineData("not a culture", false)]
+    public void TextCultureValidation_PreservesAcceptedPayload(string culture, bool valid)
+    {
+        var text = new HmiText(culture, "  text\nwith\r\nwhitespace  ");
+        var item = new HmiWriteOperationRequest { OperationId = "a", Operation = "update_tag", TagName = "Tag", Comment = [text] };
+        Assert.Equal(valid, HmiWriteCatalog.ValidateWrite([item]).IsValid);
+        Assert.Equal(culture, item.Comment[0].Culture);
+        Assert.Equal(text.Text, item.Comment[0].Text);
+    }
+
+    [Fact]
+    public void TextCultures_RejectCanonicalDuplicates()
+    {
+        var item = new HmiWriteOperationRequest { OperationId = "a", Operation = "update_tag", TagName = "Tag",
+            Comment = [new("en-US", "a"), new("en-us", "b")] };
+        Assert.False(HmiWriteCatalog.ValidateWrite([item]).IsValid);
+    }
+    [Theory]
     [InlineData(256)]
     [InlineData(257)]
     [InlineData(200000)]
@@ -48,7 +71,11 @@ public class HmiWriteCatalogTests
     [InlineData("\"operation\":\"create_tag\",\"tableName\":\"T\",\"tagName\":\"X\",\"dataType\":\"Bool\"", true)]
     [InlineData("\"operation\":\"create_tag\",\"tableName\":\"T\",\"tagName\":\"X\",\"connection\":\"C\",\"plcTag\":\"DB.M\"", true)]
     [InlineData("\"operation\":\"update_tag\",\"tagName\":\"X\",\"connection\":\"C\"", false)]
-    [InlineData("\"operation\":\"update_tag\",\"tagName\":\"X\",\"plcTag\":\"DB.M\",\"dataType\":\"Bool\"", false)]
+    [InlineData("\"operation\":\"create_tag\",\"tableName\":\"T\",\"tagName\":\"X\",\"connection\":\"C\",\"plcTag\":\"DB.M\",\"dataType\":\"Bool\"", true)]
+    [InlineData("\"operation\":\"create_tag\",\"tableName\":\"T\",\"tagName\":\"X\",\"plcTag\":\"DB.M\"", true)]
+    [InlineData("\"operation\":\"create_tag\",\"tableName\":\"T\",\"tagName\":\"X\"", false)]
+    [InlineData("\"operation\":\"create_tag\",\"tableName\":\"T\",\"tagName\":\"X\",\"connection\":\"C\"", false)]
+    [InlineData("\"operation\":\"update_tag\",\"tagName\":\"X\",\"plcTag\":\"DB.M\",\"dataType\":\"Bool\"", true)]
     [InlineData("\"operation\":\"delete_tag\",\"tagName\":\"T.M\"", true)]
     [InlineData("\"operation\":\"create_alarm\",\"alarmKind\":\"discrete\",\"alarmName\":\"A\",\"triggerTag\":\"T.M\"", true)]
     [InlineData("\"operation\":\"create_alarm\",\"alarmKind\":\"analog\",\"alarmName\":\"A\",\"triggerTag\":\"T\",\"condition\":\"Equal\",\"conditionValue\":50", true)]
@@ -82,7 +109,7 @@ public class HmiWriteCatalogTests
     {
         var op = Read("\"operation\":\"update_alarm\",\"alarmKind\":\"analog\",\"alarmName\":\"A\",\"conditionValue\":" + json);
         Assert.True(HmiWriteCatalog.ValidateWrite([op]).IsValid);
-        var worker = HmiWriteCatalog.ToWorkerRequest(op, "H");
+        var worker = HmiWriteCatalog.ToWorkerRequest(op);
         Assert.Equal(integer, worker.ConditionValueInt32);
         Assert.Equal(real, worker.ConditionValueDouble);
     }
@@ -220,15 +247,15 @@ public class HmiWriteCatalogTests
     }
 
     [Fact]
-    public void WorkerRequest_NormalizesOnlyEventTextAndResolvedName()
+    public void WorkerRequest_NormalizesEventTextAndPreservesOriginalSelector()
     {
         var op = new HmiWriteOperationRequest
         {
             OperationId = "one", Operation = "update_alarm", HmiName = "alias", AlarmName = "A", AlarmKind = "discrete",
             EventText = [new("en-US", "a&b<c")], InfoText = [new("en-US", "a&b<c")],
         };
-        var result = HmiWriteCatalog.ToWorkerRequest(op, "resolved");
-        Assert.Equal("resolved", result.HmiName);
+        var result = HmiWriteCatalog.ToWorkerRequest(op);
+        Assert.Equal("alias", result.HmiName);
         Assert.Equal("<body><p>a&amp;b&lt;c</p></body>", result.EventText![0].Text);
         Assert.Equal("a&b<c", result.InfoText![0].Text);
         Assert.Equal("a&b<c", op.EventText[0].Text);

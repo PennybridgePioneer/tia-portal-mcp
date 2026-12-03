@@ -160,7 +160,7 @@ public class ProjectBindingCheckTests
         var result = check.Run();
 
         Assert.Equal(DiagnosticStatus.Failed, result.Status);
-        Assert.Contains("not a TIA Portal V21 .ap21 file", result.Message);
+        Assert.Contains("not a TIA Portal .ap20 or .ap21 file", result.Message);
     }
 
     [Fact]

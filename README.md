@@ -12,14 +12,14 @@
 
 MCP server for Siemens SIMATIC TIA Portal V21. It lets MCP clients and AI agents inspect a running TIA Portal project through the Siemens Openness API.
 
-The current implementation covers project discovery and lifecycle operations, PLC block export/import, tag table reads, guarded PLC software writes, hardware/network discovery, WinCC Unified HMI inspection and guarded tag-table/tag/alarm writes, standalone VCI workspace operations, cross-reference diagnostics, hardware catalog search, guarded network-device provisioning, and compile/check diagnostics.
+The current implementation covers project discovery and lifecycle operations, PLC block export/import, tag table reads, guarded PLC software writes, hardware/network discovery, WinCC Unified HMI inspection and guarded tag-table/tag/alarm writes, standalone VCI workspace operations, library inspection and guarded library writes, cross-reference diagnostics, hardware catalog search, guarded network-device provisioning, and compile/check diagnostics.
 
 ## Tools
 
-The server exposes 8 tools in `read-only`, 19 in `read-write` (the startup default), and the same 19 in `full`.
+The server exposes 9 tools in `read-only` (the startup default), 21 in `read-write`, and the same 21 in `full`.
 `read-write` permits in-project edits, compilation and project lifecycle calls, asking once per actual lifecycle call.
 `full` adds no tools or operations; it only runs lifecycle calls without the prompt. Every write tool
-(`plc_write`, `network_write`, `hmi_write`, `vci_write` and the six lifecycle tools) uses one guarded single-call pipeline; there are no
+(`plc_write`, `network_write`, `hmi_write`, `vci_write`, `library_write` and the six lifecycle tools) uses one guarded single-call pipeline; there are no
 safety tokens and no PLC run/stop.
 
 ### PLC reads and cross-references
@@ -30,16 +30,32 @@ safety tokens and no PLC run/stop.
 ### HMI reads and writes
 
 - `hmi_read` - run up to 50 read-only WinCC Unified HMI operations in one call (devices, tags, connections, alarms, logs, screens and items, faceplates, navigation, runtime settings, script modules, text and graphic lists, languages and `validate`). Registered in every access mode, paged with `offset`/`limit` (default 100), structured JSON with `contractVersion` `1.1`. Classic WinCC devices are listed but not read. See the [HMI operations summary](https://github.com/Czarnak/tia-portal-mcp/blob/main/docs/SupportedOperations/HMI_OPERATIONS_SUMMARY.md).
-- `hmi_write(operations, dryRun=false)` - create, update or delete WinCC Unified tag tables, tags and discrete/analog alarms: nine operations in read-write/full, up to 50 caller-ordered items on one verified standalone project or local session. Binding requires an existing connection. Set `dryRun:true` for preview; execution stops at the first failure without batch rollback or server elicitation. Read actual state before retrying. The [HMI reference](https://github.com/Czarnak/tia-portal-mcp/blob/main/docs/SupportedOperations/HMI_OPERATIONS_SUMMARY.md#writes-hmi_write) documents fields, guards, partial failures and member-dependency limits; the [acceptance report](https://github.com/Czarnak/tia-portal-mcp/blob/main/docs/superpowers/acceptance/reports/2026-10-14-hmi-write-live-acceptance.md) retains the scoped runtime and performance evidence.
+- `hmi_write(operations, dryRun=false)` - create, update or delete WinCC Unified tag tables, tags and discrete/analog alarms: nine operations in read-write/full, up to 50 caller-ordered items on one verified standalone project or local session, with write contract `2.0`. Set `dryRun:true` for preview; execution stops at the first failure without batch rollback or server elicitation. `EngineeringTargetInvocationException` during mutation is `engineering_rejected` unless `portal_lost` takes precedence. Typed Siemens failures carry `engineeringError` except for `portal_lost`; partial outcomes are conditional on writer allocation. Inspect actual state, run public `validate` and compile the HMI device in TIA Portal after writes. The [HMI reference](https://github.com/Czarnak/tia-portal-mcp/blob/main/docs/SupportedOperations/HMI_OPERATIONS_SUMMARY.md#writes-hmi_write) documents fields, three guards and shared verification; the [qualification record](https://github.com/Czarnak/tia-portal-mcp/blob/main/docs/superpowers/acceptance/reports/2026-10-30-hmi-write-native-rejections-live-verification.md) records completed qualification within the recorded R1/R2/R3 scope.
 
 ### Version Control Interface
 
 - `vci_read` - inspect standalone-project workspaces, paged mappings, optional raw status and supported leaf formats in every mode.
 - `vci_write(operations, dryRun=false)` - create/delete workspaces, export leaf scopes, sync in either direction and delete mappings in read-write/full. It executes by default, previews with `dryRun:true`, and stops after the first failed item without rollback across items or server elicitation. Save the project to persist workspaces and mappings; inspect current state before retrying. The [VCI reference](https://github.com/Czarnak/tia-portal-mcp/blob/main/docs/SupportedOperations/VCI_OPERATIONS_SUMMARY.md) gives formats, path guards, sync decisions, Portal-loss recovery and scoped acceptance limits.
 
+### Library reads
+
+- `library_read` - run up to 50 read-only library operations in one call: `list_global_libraries`, `inspect_library`, `list_children`, `list_versions` and `list_dependencies`. Registered in every access mode, structured JSON with `contractVersion` `1.0`. It needs a verified binding like every content tool (`bind_project` first) and never opens, retrieves, saves, closes or changes a library. `list_global_libraries` lists every global library available in the bound Portal (system, corporate and user) with `libraryType` and `isOpen`; only libraries already open in TIA Portal can be read further. Project-library reads work on standalone projects. Paged operations take `offset`/`limit` (1-200, default 100) or the returned `nextCursor`, which continues a frozen row set with live values. A flag that cannot be read is null with a diagnostic, never false. See the [library operations summary](https://github.com/Czarnak/tia-portal-mcp/blob/main/docs/SupportedOperations/LIBRARY_OPERATIONS_SUMMARY.md) for fields, paging and the live-verified scope.
+
+### Library writes
+
+Global `inspect_library` can include author, multilingual comments, languages, history and product
+metadata with `includeMetadata:true`. `create_global` returns metadata and accepts an optional
+nonblank author, capped at 255 UTF-16 code units; release authors share that cap. `set_comments` edits
+multilingual comments and `set_languages` activates languages or sets editing/reference languages on an
+already-open global library. Each metadata item uses a native transaction and checks its end-state
+before commit; edits dirty the library without saving it. Last writer wins; inspect metadata before retrying
+an uncertain commit/disposal failure. Language removal is not supported.
+
+- `library_write(operations, dryRun=false)` - 22 operations in read-write/full, up to 50 caller-ordered items, write contract `2.0` (`library_read` stays `1.0`): global-library lifecycle, folders, master copies and versioned FB/FC/PLC UDT types (`create_type`, `create_type_version`, `release_type_version`, `set_default_type_version`, `synchronize_type`, `instantiate_type_version`, `delete_type`, `delete_type_version`). Every call needs a verified binding; project-library and PLC items need a standalone project. It executes by default, previews with `dryRun:true`, stops at the first failure and never rolls back the batch. Read-write asks once only for a call containing global-library lifecycle; content-only calls and full never ask. Only previews and prompting calls plan. Other applies return `effects:[]`, resolve items as they run and can use earlier creations. Change type content through a fresh `plc_read` hash, `create_type_version` and release; a compile-first workflow is recommended for library-placed PLC objects before content reads. Release and synchronization report default changes without restoring the previous default. See the [library operations summary](https://github.com/Czarnak/tia-portal-mcp/blob/main/docs/SupportedOperations/LIBRARY_OPERATIONS_SUMMARY.md#writes-library_write) for selectors, checks, planned-call dependencies and live scope.
+
 ### PLC writes
 
-- `plc_write(operations, dryRun=false)` - run up to 50 PLC software writes in caller order against one verified, already-open project. Operations: `update_block_logic`, `update_type_content`, `create_block` / `delete_block`, `create_block_group` / `delete_block_group`, `create_tag_table` / `delete_tag_table`, `create_tag` / `update_tag` / `delete_tag`, `create_user_constant` / `update_user_constant` / `delete_user_constant`. Set `dryRun:true` to preview effects and guards without mutation. No confirmation prompt is sent in any mode. Phases are `preview`, `applied`, `blocked` and `error`. Execution stops at the first failure and never rolls back, so re-read with `plc_read` before retrying. Later items may use objects created earlier in the same call.
+- `plc_write(operations, dryRun=false)` - run up to 50 PLC software writes in caller order against one verified, already-open project. Operations: `update_block_logic`, `update_type_content`, `create_block` / `delete_block`, `create_block_group` / `delete_block_group`, `create_tag_table` / `delete_tag_table`, `create_tag` / `update_tag` / `delete_tag`, `create_user_constant` / `update_user_constant` / `delete_user_constant`. Set `dryRun:true` to preview effects and guards without mutation. No confirmation prompt is sent in any mode. Phases are `preview`, `applied`, `blocked` and `error`. Execution stops at the first failure and never rolls back, so re-read with `plc_read` before retrying. Later items may use objects created earlier in the same call. Creates are not collision-checked before mutation. Scoped live cases demonstrated duplicate tag, table, block and group rejections, the default-table delete rejection, and four additional namespace directions; this is not a guarantee for every collision. Native `EngineeringTargetInvocationException` failures in mutation worker methods become `engineering_rejected` with the exception type, bounded message and inner chain in `engineeringError` (Portal UI language). Guards cover delete consequences, address overlap and unreadable evidence; the singleton-OB check is retained because native redundancy was not demonstrated. Verification reads back content only (`contentHash`), `trusted` otherwise (write contract `2.0`); see the [PLC operations reference](https://github.com/Czarnak/tia-portal-mcp/blob/main/docs/SupportedOperations/PLC_OPERATIONS_SUMMARY.md#failures-from-tia-portal).
 
 Content writes (`update_block_logic`, `update_type_content`) take the document as `content` together with `expectedContentHash`, the `contentHash` from a `plc_read` of the same object in the same format. Content changed since that read is rejected with `state_changed`. A document over the value budget is omitted from the read, has no hash, and cannot be updated through `plc_write`; the budgets default to 60,000 characters per value and 180,000 per response and can be raised at startup with `--max-item-chars`/`--max-document-chars` (see [response size limits](https://github.com/Czarnak/tia-portal-mcp/blob/main/docs/guides/mcp-client-configuration.md#response-size-limits)). `preview_write_batch`, `apply_write_batch` and `execute_read_batch` were retired; their operations moved to `plc_write` and `plc_read`.
 
@@ -92,9 +108,10 @@ Project-tree callers must use `v3.0.0` or newer: the v2 `startPath` input and ba
 
 ## Write safety
 
-Every write tool validates input, prepares the exact binding, resolves targets, evaluates guards,
-mutates, verifies, and audits in one call. `plc_write`, `network_write`, `hmi_write` and `vci_write` register only block and
-info guards, so they never prompt. On every write tool `dryRun:true` returns `phase:preview`
+Every write tool validates input, pins the exact binding, mutates, verifies and audits in one call.
+Target resolution and tool-owned checks run in planning or beside mutation according to the domain.
+`plc_write`, `network_write`, `hmi_write` and `vci_write` never prompt. `library_write` asks once in
+read-write when the call includes global-library lifecycle; its content-only calls never prompt. On every write tool `dryRun:true` returns `phase:preview`
 without mutation or a confirmation prompt. In read-write every actual lifecycle call requires one form elicitation
 with explicit acceptance and boolean `confirm:true`, including calls with only info guards or no
 guards. Unsupported clients, decline, cancel, timeout, or transport failure deny with `access_denied`.
@@ -113,7 +130,7 @@ Lifecycle uses pinned binding and transition checks;
 open/create can start unbound, save-as binds the resulting copy, and close clears the binding.
 Lifecycle audits every call, including dry runs and refusals, in `writes-yyyy-MM-dd.jsonl` under
 `%LOCALAPPDATA%\TiaMcpServer\audit`; audit v2 records confirmation by `user`, `policy`, or `none`.
-`plc_write`, `network_write`, `hmi_write` and `vci_write` also record one audit v2 per entered call, including previews and denials, with confirmation `none` in read-write and `policy` in full; SDK argument rejection before entry has no write audit. The legacy write audit stream was retired.
+`plc_write`, `network_write`, `hmi_write`, `vci_write` and `library_write` also record one audit v2 per entered call, including previews and denials, with confirmation `none` in read-write and `policy` in full; SDK argument rejection before entry has no write audit. The legacy write audit stream was retired.
 
 The worker never attaches to the first enumerated TIA Portal or selects the first open project. It
 requires an exact path match or a genuinely sole candidate; multiple possible targets fail with
@@ -128,7 +145,7 @@ project is treated as UI-owned. Read-only never opens, creates, saves or closes 
 explicit binding may switch the selected session. Project-tree cursors reject binding changes,
 including a switch away and back to the same path.
 
-`plc_write`, `network_write`, `hmi_write` and `vci_write` plan and re-plan exact current targets under one pinned verified project binding, then mutate, verify the attempted prefix, and audit under that same lease, so a concurrent rebind cannot redirect a planned write. `plc_write` blocks name collisions, `create_block` on an existing block, deleting the default tag table, and unreadable evidence before anything runs; deletes and address overlaps are reported as info.
+`plc_write`, `network_write`, `hmi_write`, `vci_write` and `library_write` pin one verified project binding through any planning, ordered mutation, verification and audit, so a concurrent rebind cannot redirect a planned write. Network and HMI do not re-plan per item or perform worker read-back. HMI plans from one initial public-read evidence set per HMI; those reads are sequential and non-atomic. Both domains record completed items as `trusted` or `superseded`. `plc_write` blocks name collisions, `create_block` on an existing block, deleting the default tag table, and unreadable evidence before anything runs; deletes and address overlaps are reported as info.
 
 Lifecycle rejection has top-level `{category,message}` `error` and MCP `isError:true`. An attempted
 write or verification failure instead has `success:false`, `error:null`, and `isError:false`, with
@@ -184,9 +201,9 @@ structured results. This custom-integration requirement is separate from the `br
 v3 migration described above.
 
 Supported clients for `tia-mcp install`: Claude Code, Codex, OpenCode, MiMoCode. Servers register in
-**read-only** mode by default (eight tools); add `--access-mode read-write` for edits, compilation,
-and lifecycle with one prompt per actual call (nineteen tools). Select `--access-mode full` for
-lifecycle without server elicitation (the same nineteen tools).
+**read-only** mode by default (nine tools); add `--access-mode read-write` for edits, compilation,
+and lifecycle with one prompt per actual call (twenty-one tools). Select `--access-mode full` for
+lifecycle without server elicitation (the same twenty-one tools).
 
 Binding to a specific project, every install option, and the full access-mode reference are in the
 [installation guide](https://github.com/Czarnak/tia-portal-mcp/blob/main/docs/guides/installation.md). To build from source instead of installing

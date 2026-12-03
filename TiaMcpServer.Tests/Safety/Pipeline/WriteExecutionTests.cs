@@ -33,6 +33,174 @@ public sealed class WriteExecutionTests
             _gate, _audit, FakeWriteDomain.Catalog, new SteppingTimeProvider(TimeSpan.FromMilliseconds(7)));
     }
 
+    [Theory]
+    [InlineData(McpAccessMode.Full, "policy")]
+    [InlineData(McpAccessMode.ReadWrite, "none")]
+    public async Task Apply_DomainOptsOut_DoesNotCallPlanAsync(McpAccessMode mode, string confirmationBy)
+    {
+        _gate.AccessMode = mode;
+        _domain.PlanBeforeApply = false;
+        _domain.ThrowOnCall = "plan";
+
+        var (result, doc) = await RunAsync(new[] { Item("a") });
+
+        AssertOutcome(result, doc, WritePhases.Applied, isError: false, category: null);
+        Assert.True(doc.GetProperty("success").GetBoolean());
+        Assert.Equal(new[] { "validate", "mutate:a", "project:a", "verify", "compose" }, _domain.Calls);
+        Assert.Empty(doc.GetProperty("effects").EnumerateArray());
+        var audit = Assert.Single(_audit.Records);
+        Assert.Equal(confirmationBy, audit.Confirmation.By);
+        Assert.Equal("not_requested", audit.Confirmation.Outcome);
+        AssertAuditedInsideLease();
+    }
+
+    [Fact]
+    public async Task DryRun_DomainOptsOut_StillPlans()
+    {
+        _domain.PlanBeforeApply = false;
+
+        var (result, doc) = await RunAsync(new[] { Item("a", guards: new[] { Info }) }, dryRun: true);
+
+        AssertOutcome(result, doc, WritePhases.Preview, isError: false, category: null);
+        Assert.Equal(new[] { "validate", "plan", "guards", "compose" }, _domain.Calls);
+        Assert.Single(doc.GetProperty("effects").EnumerateArray());
+        Assert.Equal(Info, GuardById(doc, Info).GetProperty("id").GetString());
+    }
+
+    [Fact]
+    public async Task PromptingCall_DomainOptsOut_StillPlans()
+    {
+        _gate.AccessMode = McpAccessMode.ReadWrite;
+        _domain.PlanBeforeApply = false;
+        _domain.ConfirmsCallOverride = _ => true;
+        var prompts = 0;
+        var confirmation = new UserConfirmation(true, (request, _) =>
+        {
+            Assert.Contains("delete target-a", request.Message);
+            Assert.Equal(0, _domain.MutationCount);
+            prompts++;
+            return ValueTask.FromResult(new ElicitResult
+            {
+                Action = "accept",
+                Content = new Dictionary<string, JsonElement> { ["confirm"] = JsonSerializer.SerializeToElement(true) }
+            });
+        }, TimeSpan.FromSeconds(1));
+
+        var result = await _execution.RunAsync(_domain, Call(new[] { Item("a") }), new(confirmation));
+
+        Assert.False(result.IsError == true);
+        Assert.Equal(1, prompts);
+        Assert.Equal(new[] { "validate", "plan", "guards", "plan", "guards", "mutate:a", "project:a", "verify", "compose" }, _domain.Calls);
+        Assert.Equal("client", Assert.Single(_audit.Records).Confirmation.By);
+    }
+
+    [Fact]
+    public async Task Apply_NoPlan_ItemsRunInOrderAndStopAtFirstFailure()
+    {
+        _domain.PlanBeforeApply = false;
+
+        var (result, doc) = await RunAsync(new[]
+        {
+            Item("a"), Item("b", dependsOn: "a", failWith: WorkerFailureCategories.WorkerOperationFailed), Item("c")
+        });
+
+        AssertOutcome(result, doc, WritePhases.Applied, isError: false, category: null);
+        Assert.False(doc.GetProperty("success").GetBoolean());
+        Assert.Equal(new[] { "validate", "mutate:a", "project:a", "mutate:b", "project:b", "verify", "compose" }, _domain.Calls);
+        Assert.Equal(new[] { OperationBatchStatus.Succeeded, OperationBatchStatus.Failed, OperationBatchStatus.Skipped },
+            Strings(doc.GetProperty("batch").GetProperty("operations"), "status"));
+    }
+
+    [Theory]
+    [InlineData(WorkerFailureCategories.GuardBlocked, false)]
+    [InlineData(WorkerFailureCategories.GuardBlocked, true)]
+    [InlineData(WorkerFailureCategories.StateChanged, false)]
+    [InlineData(WorkerFailureCategories.StateChanged, true)]
+    [InlineData(WorkerFailureCategories.TargetNotFound, false)]
+    [InlineData(WorkerFailureCategories.TargetNotFound, true)]
+    public async Task PartialWrite_PreconditionRefusalWithoutOutcome_NotCountedAsMutated(string category, bool earlierSuccess)
+    {
+        _domain.PlanBeforeApply = false;
+        var items = new List<FakeWriteItem>();
+        if (earlierSuccess) items.Add(Item("a"));
+        items.Add(Item("b", failWith: category));
+        items.Add(Item("c"));
+
+        var (result, doc) = await RunAsync(items);
+
+        AssertOutcome(result, doc, WritePhases.Applied, isError: false, category: null);
+        var failed = doc.GetProperty("batch").GetProperty("operations")[earlierSuccess ? 1 : 0];
+        Assert.Equal(category, failed.GetProperty("failure").GetProperty("category").GetString());
+        Assert.DoesNotContain(WriteExecution.PartialWriteMessage, Strings(failed.GetProperty("warnings")));
+        if (earlierSuccess)
+        {
+            Assert.Equal(WriteExecution.PartialWriteNotMutatedMessage,
+                GuardById(doc, WriteGuardCatalog.PartialWriteGuardId).GetProperty("message").GetString());
+        }
+        else
+        {
+            Assert.Empty(doc.GetProperty("guards").EnumerateArray());
+        }
+    }
+
+    [Fact]
+    public async Task PartialWrite_PreconditionRefusalWithOutcome_CountedAsMutated()
+    {
+        _domain.PlanBeforeApply = false;
+        _domain.FailureOutcome = JsonSerializer.SerializeToElement(new { changed = true });
+
+        var (_, doc) = await RunAsync(new[] { Item("a", failWith: WorkerFailureCategories.TargetNotFound), Item("b") });
+
+        Assert.Equal(WriteExecution.PartialWriteMessage,
+            GuardById(doc, WriteGuardCatalog.PartialWriteGuardId).GetProperty("message").GetString());
+    }
+
+    [Theory]
+    [InlineData(WorkerFailureCategories.StateChanged)]
+    [InlineData(WorkerFailureCategories.TargetNotFound)]
+    public async Task PartialWrite_ExplicitMutationEvidence_OverridesPreconditionCategory(string category)
+    {
+        _domain.PlanBeforeApply = false;
+        _domain.MutationEvidenceOverride = (_, _) => true;
+
+        var (_, doc) = await RunAsync(new[] { Item("a", failWith: category), Item("b") });
+
+        Assert.Contains(doc.GetProperty("guards").EnumerateArray(),
+            guard => guard.GetProperty("message").GetString() == WriteExecution.PartialWriteMessage);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task PartialWrite_ExplicitNoMutationEvidence_OverridesFailureCategory(bool earlierSuccess)
+    {
+        _domain.PlanBeforeApply = false;
+        _domain.MutationEvidenceOverride = (_, _) => false;
+        var items = new List<FakeWriteItem>();
+        if (earlierSuccess) items.Add(Item("a"));
+        items.Add(Item("b", failWith: WorkerFailureCategories.WorkerOperationFailed));
+        items.Add(Item("c"));
+
+        var (_, doc) = await RunAsync(items);
+
+        Assert.DoesNotContain(doc.GetProperty("guards").EnumerateArray(),
+            guard => guard.GetProperty("message").GetString() == WriteExecution.PartialWriteMessage);
+        if (earlierSuccess)
+            Assert.Equal(WriteExecution.PartialWriteNotMutatedMessage,
+                GuardById(doc, WriteGuardCatalog.PartialWriteGuardId).GetProperty("message").GetString());
+        else
+            Assert.Empty(doc.GetProperty("guards").EnumerateArray());
+    }
+
+    [Fact]
+    public async Task DefaultDomain_StillPlansOnApply()
+    {
+        var (result, doc) = await RunAsync(new[] { Item("a") });
+
+        AssertOutcome(result, doc, WritePhases.Applied, isError: false, category: null);
+        Assert.Equal(ApplyA, _domain.Calls);
+    }
+
     [Fact]
     public async Task EmptyCall_IsRejectedBeforeTheGate()
     {
@@ -370,6 +538,55 @@ public sealed class WriteExecutionTests
             new[] { "validate", "plan", "guards", "mutate:a", "project:a", "mutate:b", "project:b", "verify", "compose" },
             _domain.Calls);
         Assert.Equal(2, doc.GetProperty("verification").GetProperty("mutationCount").GetInt32());
+    }
+
+    [Fact]
+    public async Task EngineeringRejectedItem_CarriesTheSiemensErrorOnThatItemOnly()
+    {
+        _domain.FailureEngineeringError = new EngineeringErrorInfo
+        {
+            Type = "EngineeringTargetInvocationException",
+            Message = "Siemens says no.",
+            Inner = { new EngineeringInnerErrorInfo { Type = "InvalidOperationException", Message = "deeper" } }
+        };
+
+        var (result, doc) = await RunAsync(new[]
+        {
+            Item("a"), Item("b", failWith: WorkerFailureCategories.EngineeringRejected), Item("c")
+        });
+
+        AssertOutcome(result, doc, WritePhases.Applied, isError: false, category: null);
+        var operations = doc.GetProperty("batch").GetProperty("operations");
+        Assert.False(operations[0].TryGetProperty("failure", out var succeeded) && succeeded.ValueKind != JsonValueKind.Null);
+        var failure = operations[1].GetProperty("failure");
+        Assert.Equal("engineering_rejected", failure.GetProperty("category").GetString());
+        var error = failure.GetProperty("engineeringError");
+        Assert.Equal("EngineeringTargetInvocationException", error.GetProperty("type").GetString());
+        Assert.Equal("Siemens says no.", error.GetProperty("message").GetString());
+        var inner = Assert.Single(error.GetProperty("inner").EnumerateArray());
+        Assert.Equal("InvalidOperationException", inner.GetProperty("type").GetString());
+        Assert.Equal("deeper", inner.GetProperty("message").GetString());
+        Assert.Equal(OperationBatchStatus.Skipped, operations[2].GetProperty("status").GetString());
+    }
+
+    [Fact]
+    public async Task FailureWithoutSiemensEvidence_OmitsTheEngineeringErrorMember()
+    {
+        var (_, doc) = await RunAsync(new[] { Item("a", failWith: WorkerFailureCategories.WorkerOperationFailed) });
+
+        var failure = doc.GetProperty("batch").GetProperty("operations")[0].GetProperty("failure");
+        Assert.False(failure.TryGetProperty("engineeringError", out _));
+    }
+
+    [Fact]
+    public async Task HostSideRejection_NeverCarriesAnEngineeringError()
+    {
+        _domain.FailureEngineeringError = new EngineeringErrorInfo { Type = "X", Message = "stale" };
+        _domain.PlanFailure = new WriteToolError(WorkerFailureCategories.TargetNotFound, "No such target.");
+
+        var (_, doc) = await RunAsync(new[] { Item("a", failWith: WorkerFailureCategories.EngineeringRejected) });
+
+        Assert.DoesNotContain("engineeringError", doc.GetRawText());
     }
 
     [Fact]

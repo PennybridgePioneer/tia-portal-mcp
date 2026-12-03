@@ -4,9 +4,7 @@ using ModelContextProtocol.Protocol;
 using TiaMcpServer.Contracts.Project;
 using TiaMcpServer.Contracts.Safety;
 using TiaMcpServer.Contracts.Worker;
-using TiaMcpServer.Safety.Pipeline;
 using TiaMcpServer.Tests.TestSupport;
-using TiaMcpServer.Tools;
 using TiaMcpServer.Worker;
 using Xunit;
 using TiaMcpServer.Contracts.Shared;
@@ -69,7 +67,7 @@ public sealed class LifecycleMcpProtocolTests
             mode, audit.Path, tool is "open_project" or "create_project" ? null : fixture.SourcePath, clientOptions: options);
         var before = harness.WorkerClient.BindingSnapshot;
         var result = await harness.Client.CallToolAsync(tool, fixture.Arguments(tool));
-        var document = Document(result);
+        var document = CanonicalToolDocument.Read(result);
         Assert.Equal(mode == McpAccessMode.ReadWrite && action is not null ? 1 : 0, prompts);
         Assert.Equal(applies, document.GetProperty("success").GetBoolean());
         Assert.Equal(!applies, result.IsError == true);
@@ -117,11 +115,11 @@ public sealed class LifecycleMcpProtocolTests
         var before = await harness.Client.CallToolAsync("compile_check", new Dictionary<string, object?>());
         Assert.Equal("binding_conflict", before.StructuredContent!.Value.GetProperty("error").GetProperty("category").GetString());
         var opened = await harness.Client.CallToolAsync("open_project", fixture.Arguments("open_project"));
-        Assert.True(Document(opened).GetProperty("success").GetBoolean());
+        Assert.True(CanonicalToolDocument.Read(opened).GetProperty("success").GetBoolean());
         Assert.True(harness.WorkerClient.BindingSnapshot.IsVerified);
         Assert.Equal(fixture.DestinationPath, harness.WorkerClient.BindingSnapshot.ProjectPath);
         var saved = await harness.Client.CallToolAsync("save_project", fixture.Arguments("save_project"));
-        Assert.True(Document(saved).GetProperty("success").GetBoolean());
+        Assert.True(CanonicalToolDocument.Read(saved).GetProperty("success").GetBoolean());
         Assert.Equal(2, prompts);
     }
 
@@ -213,12 +211,12 @@ public sealed class LifecycleMcpProtocolTests
         => method is "open_project" or "create_project" or "save_project" or "save_project_as" or "archive_project" or "close_project";
 
     [Theory]
-    [InlineData("accept", true, true)]
-    [InlineData("accept", false, false)]
-    [InlineData("decline", true, false)]
-    [InlineData("cancel", true, false)]
+    [InlineData("accept", true, true, "confirmed")]
+    [InlineData("accept", false, false, "unconfirmed")]
+    [InlineData("decline", true, false, "declined")]
+    [InlineData("cancel", true, false, "cancelled")]
     public async Task ReadWrite_ModifiedClose_ConfirmsAndAuditsOutcome(
-        string action, bool confirm, bool applied)
+        string action, bool confirm, bool applied, string outcome)
     {
         using var audit = new TempAuditDirectory();
         using var fixture = new LifecycleProtocolFixture("-modified");
@@ -244,7 +242,7 @@ public sealed class LifecycleMcpProtocolTests
         });
 
         Assert.Single(prompts);
-        var document = Document(result);
+        var document = CanonicalToolDocument.Read(result);
         Assert.Equal(applied, document.GetProperty("success").GetBoolean());
         Assert.Equal(!applied, result.IsError == true);
         Assert.Equal(applied ? "applied" : "blocked", document.GetProperty("phase").GetString());
@@ -252,8 +250,14 @@ public sealed class LifecycleMcpProtocolTests
         Assert.Equal(applied ? ProjectBindingSnapshot.UnboundState : ProjectBindingSnapshot.VerifiedState,
             harness.WorkerClient.BindingSnapshot.State);
         Assert.Empty(StructuredContractInspector.FindViolations(result));
-        AssertAudit(audit.Path, result, applied ? "user" : null, confirmationBy: "user",
-            confirmationOutcome: applied ? "confirmed" : action == "cancel" ? "cancelled" : "declined");
+        if (outcome is "declined" or "unconfirmed")
+        {
+            var message = document.GetProperty("error").GetProperty("message").GetString()!;
+            Assert.Contains($"MCP client returned '{outcome}'", message);
+            Assert.Contains("does not prove that a person saw a prompt", message);
+        }
+        AssertAudit(audit.Path, result, applied ? "client" : null, confirmationBy: "client",
+            confirmationOutcome: outcome);
     }
 
     [Fact]
@@ -270,7 +274,7 @@ public sealed class LifecycleMcpProtocolTests
         });
 
         Assert.False(result.IsError == true);
-        Assert.True(Document(result).GetProperty("success").GetBoolean());
+        Assert.True(CanonicalToolDocument.Read(result).GetProperty("success").GetBoolean());
         Assert.Equal(ProjectBindingSnapshot.UnboundState, harness.WorkerClient.BindingSnapshot.State);
         AssertAudit(audit.Path, result, "policy");
     }
@@ -311,7 +315,7 @@ public sealed class LifecycleMcpProtocolTests
             ["saveBeforeClose"] = false
         });
 
-        var document = Document(result);
+        var document = CanonicalToolDocument.Read(result);
         Assert.Equal(0, prompts);
         Assert.True(result.IsError == true);
         Assert.False(document.GetProperty("success").GetBoolean());
@@ -326,7 +330,7 @@ public sealed class LifecycleMcpProtocolTests
         Assert.Contains("get_project_status", methods);
         Assert.DoesNotContain(methods, IsLifecycleMutation);
         Assert.Empty(StructuredContractInspector.FindViolations(result));
-        AssertAudit(audit.Path, result, null, confirmationBy: "user", confirmationOutcome: "failed");
+        AssertAudit(audit.Path, result, null, confirmationBy: "client", confirmationOutcome: "failed");
     }
 
     [Fact]
@@ -363,7 +367,7 @@ public sealed class LifecycleMcpProtocolTests
         });
         Assert.Equal(0, prompts);
         Assert.False(result.IsError == true);
-        Assert.True(Document(result).GetProperty("success").GetBoolean());
+        Assert.True(CanonicalToolDocument.Read(result).GetProperty("success").GetBoolean());
         Assert.Equal(ProjectBindingSnapshot.UnboundState, harness.WorkerClient.BindingSnapshot.State);
         AssertAudit(audit.Path, result, "policy");
     }
@@ -387,7 +391,7 @@ public sealed class LifecycleMcpProtocolTests
             ["saveBeforeClose"] = false, ["dryRun"] = true
         });
 
-        var document = Document(result);
+        var document = CanonicalToolDocument.Read(result);
         Assert.Equal(0, prompts);
         Assert.Equal("preview", document.GetProperty("phase").GetString());
         Assert.True(document.GetProperty("success").GetBoolean());
@@ -412,7 +416,7 @@ public sealed class LifecycleMcpProtocolTests
             ["saveBeforeClose"] = false
         });
         Assert.False(result.IsError == true);
-        Assert.True(Document(result).GetProperty("success").GetBoolean());
+        Assert.True(CanonicalToolDocument.Read(result).GetProperty("success").GetBoolean());
         AssertAudit(audit.Path, result, "policy");
     }
 
@@ -429,7 +433,7 @@ public sealed class LifecycleMcpProtocolTests
         await using var harness = await McpProtocolTestHarness.StartProductionSurfaceAsync(
             McpAccessMode.Full, audit.Path, fixture.SourcePath);
         var result = await harness.Client.CallToolAsync("save_project", fixture.Arguments("save_project"));
-        var document = Document(result);
+        var document = CanonicalToolDocument.Read(result);
         Assert.False(result.IsError == true);
         Assert.False(document.GetProperty("success").GetBoolean());
         Assert.Equal("applied", document.GetProperty("phase").GetString());
@@ -465,7 +469,7 @@ public sealed class LifecycleMcpProtocolTests
         arguments["dryRun"] = true;
         if (tool == "open_project") arguments["forceRebind"] = true;
         var result = await harness.Client.CallToolAsync(tool, arguments);
-        var document = Document(result);
+        var document = CanonicalToolDocument.Read(result);
         Assert.False(result.IsError == true);
         Assert.Equal("preview", document.GetProperty("phase").GetString());
         Assert.True(document.GetProperty("success").GetBoolean(), document.GetRawText());
@@ -491,11 +495,6 @@ public sealed class LifecycleMcpProtocolTests
         }
     };
 
-    private static JsonElement Document(CallToolResult result)
-    {
-        using var document = JsonDocument.Parse(Assert.Single(result.Content.OfType<TextContentBlock>()).Text);
-        return document.RootElement.Clone();
-    }
 
     private static void AssertAudit(string directory, CallToolResult result, string? satisfaction, bool checkGuard = true,
         string? confirmationBy = null, string? confirmationOutcome = null)
@@ -508,7 +507,7 @@ public sealed class LifecycleMcpProtocolTests
         Assert.Equal("sha256:" + ContentHashRules.Sha256Hex(text), record.RootElement.GetProperty("responseHash").GetString());
         Assert.Equal(2, record.RootElement.GetProperty("recordVersion").GetInt32());
         var confirmation = record.RootElement.GetProperty("confirmation");
-        Assert.Equal(confirmationBy ?? (Document(result).GetProperty("phase").GetString() == "preview" ? "none" : "policy"), confirmation.GetProperty("by").GetString());
+        Assert.Equal(confirmationBy ?? (CanonicalToolDocument.Read(result).GetProperty("phase").GetString() == "preview" ? "none" : "policy"), confirmation.GetProperty("by").GetString());
         Assert.Equal(confirmationOutcome ?? "not_requested", confirmation.GetProperty("outcome").GetString());
         if (checkGuard)
         {

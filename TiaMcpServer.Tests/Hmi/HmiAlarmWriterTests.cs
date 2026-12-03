@@ -55,6 +55,43 @@ public class HmiAlarmWriterTests
         Assert.Equal(new[] { "Name" }, error.HmiWriteOutcome.AppliedProperties); Assert.Equal("RaisedStateTag", error.HmiWriteOutcome.FailedProperty);
         Assert.Equal((byte)0, alarm.Priority);
     }
+    [Theory] [InlineData("discrete")] [InlineData("analog")]
+    public void UpdateAlarm_TargetInvocationRejection_KeepsAppliedProperties(string kind)
+    {
+        var software = Unified("Runtime"); var request = Request(kind);
+        HmiAlarmWriter.Create(software, request);
+        var alarm = kind == "discrete" ? (Siemens.Engineering.HmiUnified.HmiAlarm.HmiAlarmCommon.AlarmBase)software.DiscreteAlarms.Find("Alarm")! : software.AnalogAlarms.Find("Alarm")!;
+        alarm.SetFailures["RaisedStateTag"] = new EngineeringTargetInvocationException("rejected");
+        request.NewName = "Renamed"; request.TriggerTag = "Missing";
+        request.AlarmName = "alarm";
+        var project = ProjectWith(DeviceWith("Panel", software));
+        using var scope = HmiWriteExecutionScope.Begin();
+        scope.EnableMethod("hmi_update_alarm");
+        var error = Assert.Throws<WorkerOperationException>(() => HmiWriteDispatch.Write(project, "hmi_update_alarm", request));
+        var execution = scope.Complete(new() { FailureCategory = error.FailureCategory }).HmiWriteExecution!;
+        Assert.Equal(WorkerFailureCategories.EngineeringRejected, error.FailureCategory);
+        Assert.Equal("TIA Portal rejected the operation: rejected", error.Message);
+        Assert.Equal("EngineeringTargetInvocationException", error.EngineeringError!.Type);
+        Assert.Equal("Renamed", alarm.Name);
+        Assert.Equal(new[] { "Name" }, error.HmiWriteOutcome!.AppliedProperties);
+        Assert.Equal("RaisedStateTag", error.HmiWriteOutcome.FailedProperty);
+        Assert.Equal(HmiWriteExecutionInfo.Possible, execution.MutationState);
+        Assert.Equal(kind, execution.Target!.AlarmKind);
+        Assert.Equal("Alarm", execution.Target.OriginalName);
+        Assert.Equal("Renamed", execution.Target.ResultingName);
+    }
+    [Theory] [InlineData("discrete")] [InlineData("analog")]
+    public void WriteLookupFailure_CarriesEngineeringError(string kind)
+    {
+        var software = new HmiSoftware(); var request = Request(kind);
+        HmiAlarmWriter.Create(software, request);
+        var alarm = kind == "discrete" ? (Siemens.Engineering.HmiUnified.HmiAlarm.HmiAlarmCommon.AlarmBase)software.DiscreteAlarms.Find("Alarm")! : software.AnalogAlarms.Find("Alarm")!;
+        if (kind == "discrete") software.DiscreteAlarms.EnumerationFailure = new EngineeringException("name broke"); else software.AnalogAlarms.EnumerationFailure = new EngineeringException("name broke");
+        var error = Assert.Throws<WorkerOperationException>(() => HmiAlarmWriter.Delete(software, request));
+        Assert.Equal(WorkerFailureCategories.WorkerOperationFailed, error.FailureCategory);
+        Assert.Equal($"The {kind} alarms could not be read: name broke", error.Message);
+        Assert.Equal("name broke", error.EngineeringError!.Message);
+    }
     [Theory] [InlineData("discrete", "deleted")] [InlineData("analog", "deleted")]
     [InlineData("discrete", "notNeeded")] [InlineData("analog", "notNeeded")]
     [InlineData("discrete", "failed")] [InlineData("analog", "failed")]

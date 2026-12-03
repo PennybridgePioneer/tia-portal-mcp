@@ -43,6 +43,7 @@ ScaffoldingReadMe.txt
 ~$*
 *~
 CodeCoverage/
+__pycache__/
 
 # MSBuild Binary and Structured Log
 *.binlog
@@ -63,9 +64,6 @@ nunit-*.xml
 *.vsix
 
 .idea/
-
-.claude/settings.local.json
-.codex/config.toml
 priv/
 mcp-inspector-tia.json
 .docs/
@@ -73,8 +71,10 @@ mcp-inspector-tia.json
 # Isolated implementation workspaces
 .worktrees/
 .superpowers/
-
 # Visual Studio 2015/2017 cache/options directory
 .vs/
 # Uncomment if you have tasks that create the project's static files in wwwroot
 #wwwroot/
+.claude/
+.codex/
+.procoder/

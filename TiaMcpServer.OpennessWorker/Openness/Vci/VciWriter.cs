@@ -1,3 +1,4 @@
+using TiaMcpServer.Contracts.Paths;
 using Siemens.Engineering;
 using Siemens.Engineering.VersionControl;
 using TiaMcpServer.Contracts.Project;
@@ -14,6 +15,7 @@ public static class VciWriter
     public static VciWriteOutcomeInfo Write(TiaPortal portal, Project project, string method, VciWriteRequestInfo write)
     {
         var outcome = new VciWriteOutcomeInfo();
+        var log = new VciFailureLog(outcome);
         VciLastAttemptedInfo? lastAttempted = null;
         var importCandidatesHandled = false;
         if (write.Operation == "delete_workspace" || write.Operation == "delete_mapping") outcome.Notes.Add(VciNotes.FilesRemain);
@@ -28,14 +30,19 @@ public static class VciWriter
             if (write.Operation == "create_workspace")
             {
                 outcome.Leaves = 1;
-                var plan = VciPlanner.Plan(project, write);
-                var root = VciPathPolicy.ValidateRoot(write.RootPath);
-                if (plan.WorkspaceConflict is not null || plan.Unverifiable is not null || !root.IsValid)
+                // The recheck refuses without an outcome (a precondition refusal must not supersede) and a Siemens read failure is never "rejected".
+                VciPlanInfo plan;
+                try { plan = VciPlanner.Plan(project, write); }
+                catch (NonRecoverableException) { throw; }
+                catch (EngineeringException siemens)
                 {
-                    outcome.Failed = 1;
-                    throw new WorkerOperationException(WorkerFailureCategories.StateChanged,
-                        plan.WorkspaceConflict ?? plan.Unverifiable ?? root.Reason!, vciWriteOutcome: outcome);
+                    var category = WorkerExecution.Classify(siemens, false);
+                    throw new WorkerOperationException(category, WorkerExecution.FailureMessage(siemens, category),
+                        engineeringError: WorkerExecution.Describe(siemens));
                 }
+                var root = VciPathPolicy.ValidateRoot(write.RootPath);
+                if (plan.WorkspaceConflict is not null || !root.IsValid)
+                    throw new WorkerOperationException(WorkerFailureCategories.StateChanged, plan.WorkspaceConflict ?? root.Reason!);
                 Directory.CreateDirectory(root.CanonicalPath!);
                 service.WorkspaceGroup.Workspaces.Create(write.WorkspaceName!, new DirectoryInfo(root.CanonicalPath!));
                 outcome.Succeeded = 1;
@@ -72,11 +79,11 @@ public static class VciWriter
                                 Attempt(new VciLastAttemptedInfo { Path = leaf.Path, Operation = write.Operation, Format = format.Format });
                                 if (format.IsFallback) outcome.FormatFallbacks++;
                                 var key = VciMirroredPath.Build(write.RelativeDirectory, leaf.Path, leaf.IsPcStation);
-                                var problem = VciMirroredPath.FirstProblem(workspace.RootPath.FullName, key);
+                                var problem = VciMirroredPath.FirstProblem(WindowsPath.RequiredFullNameOf(workspace.RootPath), key, format.Format);
                                 if (problem is not null) throw new InvalidOperationException(problem);
                                 var directory = ExportDirectory(workspace, key);
                                 Directory.CreateDirectory(directory);
-                                // Recheck the full mirrored path and current keys after directory creation, immediately before export.
+                                // Recheck containment after directory creation, immediately before export; an existing file or key is left to Portal.
                                 ExportDirectory(workspace, key);
                                 workspace.ExportObject(leaf.Object, new DirectoryInfo(key.Directory), key.FileName, format.Format);
                                 outcome.Succeeded++;
@@ -94,12 +101,11 @@ public static class VciWriter
                                 continue;
                             }
                             if (write.Operation == "sync_to_workspace" || ShouldSynchronize(mapping, VciSyncDirection.ToProject))
-                                candidates.Add((VciFileKey.FromMapping(workspace.RootPath.FullName,
-                                    mapping.DirectoryPath.FullName, mapping.FileNameWithoutExtension), lastAttempted!));
+                                candidates.Add((VciFileKey.FromMapping(WindowsPath.RequiredFullNameOf(workspace.RootPath),
+                                    WindowsPath.RequiredFullNameOf(mapping.DirectoryPath), mapping.FileNameWithoutExtension), lastAttempted!));
                         }
                         catch (NonRecoverableException) { throw; }
-                        catch (EngineeringException) { outcome.Failed++; }
-                        catch (Exception) { outcome.Failed++; }
+                        catch (Exception ex) { outcome.Failed++; log.Record(lastAttempted!, ex); }
                     }
 
                     if (candidates.Count > 0 && write.Operation == "sync_to_project")
@@ -119,8 +125,7 @@ public static class VciWriter
                                         Attempt(candidate.Attempt);
                                         try { FindMapping(project, workspace, candidate.Key, candidate.Attempt.Path).Synchronize(SynchronizationMode.WorkspaceToProject); }
                                         catch (NonRecoverableException) { throw; }
-                                        catch (EngineeringException) { allSucceeded = false; }
-                                        catch (Exception) { allSucceeded = false; }
+                                        catch (Exception ex) { allSucceeded = false; log.Record(candidate.Attempt, ex); }
                                     }
                                     if (allSucceeded && transaction.CanCommit)
                                     {
@@ -151,15 +156,15 @@ public static class VciWriter
                                 outcome.Succeeded++;
                             }
                             catch (NonRecoverableException) { throw; }
-                            catch (EngineeringException) { outcome.Failed++; }
-                            catch (Exception) { outcome.Failed++; }
+                            catch (Exception ex) { outcome.Failed++; log.Record(candidate.Attempt, ex); }
                         }
                     }
                 }
             }
             if (outcome.Failed > 0)
-                throw new WorkerOperationException(WorkerFailureCategories.WorkerOperationFailed,
-                    "One or more VCI leaves failed; inspect the counts before retrying.", vciWriteOutcome: outcome);
+                throw log.HasFailure ? log.ItemFailure()
+                    : new WorkerOperationException(WorkerFailureCategories.WorkerOperationFailed,
+                        "The VCI import transaction could not commit; no candidate was imported.", vciWriteOutcome: outcome);
             return outcome;
         }
         catch (NonRecoverableException)
@@ -174,7 +179,7 @@ public static class VciWriter
         catch (Exception ex)
         {
             if (!importCandidatesHandled) outcome.Failed++;
-            throw new WorkerOperationException(WorkerFailureCategories.WorkerOperationFailed, ex.Message, vciWriteOutcome: outcome);
+            throw VciFailureLog.Stopped(ex, outcome);
         }
         finally
         {
@@ -190,7 +195,10 @@ public static class VciWriter
                 case VciSyncDecision.SkipEqual: outcome.Skipped.Equal++; break;
                 case VciSyncDecision.SkipConflict: outcome.Skipped.Conflict++; break;
                 case VciSyncDecision.SkipTargetChanged: outcome.Skipped.TargetChanged++; break;
-                case VciSyncDecision.FailMissing: outcome.Failed++; break;
+                case VciSyncDecision.FailMissing:
+                    outcome.Failed++;
+                    log.Record(lastAttempted!, "The workspace file for this mapping is missing.");
+                    break;
                 case VciSyncDecision.Sync: return true;
             }
             return false;
@@ -207,14 +215,9 @@ public static class VciWriter
 
     private static string ExportDirectory(Workspace workspace, VciFileKey key)
     {
-        var root = workspace.RootPath.FullName;
+        var root = WindowsPath.RequiredFullNameOf(workspace.RootPath);
         var directory = VciPathPolicy.ResolveRelativeDirectory(root, key.Directory.TrimStart('\\'));
         if (!directory.IsValid) throw new InvalidOperationException(directory.Reason);
-        if (workspace.MappedObjects.Any(mapping => key.Equals(VciFileKey.FromMapping(root,
-                mapping.DirectoryPath.FullName, mapping.FileNameWithoutExtension)))
-            || (Directory.Exists(directory.CanonicalPath) && Directory.EnumerateFiles(directory.CanonicalPath!)
-                .Any(file => Path.GetFileName(file).StartsWith(key.FileName + ".", StringComparison.OrdinalIgnoreCase))))
-            throw new InvalidOperationException("The export file key is now occupied.");
         return directory.CanonicalPath!;
     }
 
@@ -222,7 +225,7 @@ public static class VciWriter
         IReadOnlyList<ProjectTreeSelectorSegment> selector)
     {
         var matches = workspace.MappedObjects.Where(mapping => key.Equals(VciFileKey.FromMapping(
-            workspace.RootPath.FullName, mapping.DirectoryPath.FullName, mapping.FileNameWithoutExtension))).ToList();
+            WindowsPath.RequiredFullNameOf(workspace.RootPath), WindowsPath.RequiredFullNameOf(mapping.DirectoryPath), mapping.FileNameWithoutExtension))).ToList();
         if (matches.Count != 1) throw new InvalidOperationException("The VCI mapping changed or is ambiguous.");
         // Imports can recreate objects; prove ownership against the current selector, not a stale handle.
         var selected = VciScopeResolver.Expand(project, selector);

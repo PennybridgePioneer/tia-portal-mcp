@@ -26,18 +26,19 @@ public sealed class TempAuditDirectoryTests
         Assert.False(Directory.Exists(directory.Path));
     }
 
-    [Fact]
-    public async Task Dispose_RetriesUntilTransientFileLockIsReleased()
+    [WindowsFact("mandatory file locks")]
+    public void Dispose_RetriesUntilTransientFileLockIsReleased()
     {
-        using var directory = new TempAuditDirectory();
-        Directory.CreateDirectory(directory.Path);
-        using var locked = new FileStream(Path.Combine(directory.Path, "requests.log"),
-            FileMode.Create, FileAccess.Write, FileShare.None);
-        var release = Task.Run(async () =>
+        FileStream? locked = null;
+        var retries = 0;
+        using var directory = new TempAuditDirectory(waitBeforeRetry: () =>
         {
-            await Task.Delay(200);
-            locked.Dispose();
+            retries++;
+            locked!.Dispose();
         });
+        Directory.CreateDirectory(directory.Path);
+        locked = new FileStream(Path.Combine(directory.Path, "requests.log"),
+            FileMode.Create, FileAccess.Write, FileShare.None);
 
         try
         {
@@ -45,13 +46,14 @@ public sealed class TempAuditDirectoryTests
         }
         finally
         {
-            await release;
+            locked.Dispose();
         }
 
+        Assert.Equal(1, retries);
         Assert.False(Directory.Exists(directory.Path));
     }
 
-    [Fact]
+    [WindowsFact("mandatory file locks")]
     public void Dispose_WithPersistentFileLock_StillThrows()
     {
         using var directory = new TempAuditDirectory();

@@ -1,8 +1,10 @@
 using TiaMcpServer.Contracts.Hmi;
+using TiaMcpServer.Contracts.Network;
 using TiaMcpServer.Contracts.Block;
-using TiaMcpServer.Contracts.Project;
 using TiaMcpServer.Contracts.Worker;
 using TiaMcpServer.Contracts.Vci;
+using TiaMcpServer.Contracts.Library;
+using TiaMcpServer.Contracts.Plc;
 
 namespace TiaMcpServer.Worker;
 
@@ -43,9 +45,24 @@ public sealed record WorkerCallResult(
     /// <summary>Typed update_block_logic evidence; absent for unrelated calls.</summary>
     public BlockImportOutcomeInfo? BlockImportOutcome { get; init; }
 
+    /// <summary>Internal canonical target and conservative mutation provenance for a PLC call.</summary>
+    public PlcWriteExecutionInfo? PlcWriteExecution { get; init; }
+
+    /// <summary>Internal canonical target and conservative mutation provenance for a Network call.</summary>
+    public NetworkWriteExecutionInfo? NetworkWriteExecution { get; init; }
+
+    /// <summary>The Siemens exception behind a worker failure; absent for host-side failures.</summary>
+    public EngineeringErrorInfo? EngineeringError { get; init; }
+
+    public ConfigureNetworkDeviceResultInfo? ConfigureNetworkDeviceOutcome { get; init; }
+
     public HmiWriteOutcomeInfo? HmiWriteOutcome { get; init; }
 
+    public HmiWriteExecutionInfo? HmiWriteExecution { get; init; }
+
     public VciWriteOutcomeInfo? VciWriteOutcome { get; init; }
+
+    public LibraryWriteOutcomeInfo? LibraryWriteOutcome { get; init; }
 
     /// <summary>Host-observed request dispatch provenance; never serialized to callers.</summary>
     internal WorkerDispatchState DispatchState { get; init; } = WorkerDispatchState.Unknown;

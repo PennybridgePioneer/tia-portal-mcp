@@ -1,4 +1,5 @@
 using TiaMcpServer.Contracts.Hmi;
+using TiaMcpServer.Contracts.Library;
 using TiaMcpServer.Contracts.Project;
 using TiaMcpServer.Contracts.Vci;
 
@@ -112,7 +113,6 @@ public static class OperationPolicyCatalog
             ["list_tag_tables"] = OperationCapability.Observe,
             ["list_network_objects"] = OperationCapability.Observe,
             ["inspect_network_object"] = OperationCapability.Observe,
-            ["probe_network_object_attributes"] = OperationCapability.Observe,
 
             // SessionSelection (all presets, selects an already-open project)
             ["select_portal_project"] = OperationCapability.SessionSelection,
@@ -134,6 +134,7 @@ public static class OperationPolicyCatalog
 
             // ProjectMutation (NOT read-only safe)
             ["update_block_logic"] = OperationCapability.ProjectMutation,
+            ["patch_block_logic"] = OperationCapability.ProjectMutation,
             ["update_type_content"] = OperationCapability.ProjectMutation,
             ["create_block"] = OperationCapability.ProjectMutation,
             ["delete_block"] = OperationCapability.ProjectMutation,
@@ -152,8 +153,6 @@ public static class OperationPolicyCatalog
             ["create_subnet"] = OperationCapability.ProjectMutation,
             ["update_subnet"] = OperationCapability.ProjectMutation,
             ["delete_subnet"] = OperationCapability.ProjectMutation,
-            ["probe_subnet_lifecycle_mutations"] = OperationCapability.ProjectMutation,
-            ["probe_io_system_qualification"] = OperationCapability.ProjectMutation,
 
             // Internal non-opening lifecycle probes and verification reads require a writable mode.
             ["probe_project_status_for_lifecycle"] = OperationCapability.ProjectLifecycle,
@@ -165,6 +164,11 @@ public static class OperationPolicyCatalog
             dict[method] = OperationCapability.Observe;
         foreach (var method in HmiWriteMethods.All)
             dict[method] = OperationCapability.ProjectMutation;
+        foreach (var method in LibraryReadMethods.All)
+            dict[method] = OperationCapability.Observe;
+        foreach (var method in LibraryWriteMethods.All)
+            dict[method] = method == LibraryWriteMethods.GlobalPlan || method == LibraryWriteMethods.ProjectPlan
+                ? OperationCapability.Observe : OperationCapability.ProjectMutation;
         foreach (var method in VciMethods.Read)
             dict[method] = OperationCapability.Observe;
         dict[VciMethods.Plan] = OperationCapability.Observe;

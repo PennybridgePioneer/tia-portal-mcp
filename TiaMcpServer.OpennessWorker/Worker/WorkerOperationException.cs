@@ -1,7 +1,9 @@
 using TiaMcpServer.Contracts.Hmi;
+using TiaMcpServer.Contracts.Network;
 using TiaMcpServer.Contracts.Block;
 using TiaMcpServer.Contracts.Worker;
 using TiaMcpServer.Contracts.Vci;
+using TiaMcpServer.Contracts.Library;
 
 namespace TiaMcpServer.OpennessWorker.Worker;
 
@@ -28,13 +30,23 @@ public sealed class WorkerOperationException : Exception
 
     public VciWriteOutcomeInfo? VciWriteOutcome { get; }
 
+    public LibraryWriteOutcomeInfo? LibraryWriteOutcome { get; }
+
+    /// <summary>The Siemens exception this wraps, so a call site that catches one can forward it instead of flattening it to text.</summary>
+    public EngineeringErrorInfo? EngineeringError { get; }
+
+    public ConfigureNetworkDeviceResultInfo? ConfigureNetworkDeviceOutcome { get; }
+
     public WorkerOperationException(
         string failureCategory,
         string message,
         IReadOnlyList<string>? warnings = null,
         BlockImportOutcomeInfo? blockImportOutcome = null,
         HmiWriteOutcomeInfo? hmiWriteOutcome = null,
-        VciWriteOutcomeInfo? vciWriteOutcome = null)
+        VciWriteOutcomeInfo? vciWriteOutcome = null,
+        EngineeringErrorInfo? engineeringError = null,
+        ConfigureNetworkDeviceResultInfo? configureNetworkDeviceOutcome = null,
+        LibraryWriteOutcomeInfo? libraryWriteOutcome = null)
         : base(message)
     {
         if (!WorkerFailureCategories.IsKnown(failureCategory))
@@ -49,5 +61,8 @@ public sealed class WorkerOperationException : Exception
         BlockImportOutcome = blockImportOutcome;
         HmiWriteOutcome = hmiWriteOutcome;
         VciWriteOutcome = vciWriteOutcome;
+        LibraryWriteOutcome = libraryWriteOutcome;
+        EngineeringError = engineeringError;
+        ConfigureNetworkDeviceOutcome = configureNetworkDeviceOutcome;
     }
 }

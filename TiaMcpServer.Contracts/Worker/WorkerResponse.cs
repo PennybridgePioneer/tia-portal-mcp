@@ -1,7 +1,10 @@
 using TiaMcpServer.Contracts.Hmi;
+using TiaMcpServer.Contracts.Network;
 using System.Text.Json.Serialization;
 using TiaMcpServer.Contracts.Block;
 using TiaMcpServer.Contracts.Vci;
+using TiaMcpServer.Contracts.Library;
+using TiaMcpServer.Contracts.Plc;
 
 namespace TiaMcpServer.Contracts.Worker;
 
@@ -26,17 +29,41 @@ public class WorkerResponse
     /// </summary>
     public string? FailureCategory { get; init; }
 
+    /// <summary>The Siemens exception behind a failure; omitted unless one caused it.</summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public EngineeringErrorInfo? EngineeringError { get; set; }
+
+    /// <summary>Settings applied before a configure_network_device rejection; omitted for unrelated methods.</summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public ConfigureNetworkDeviceResultInfo? ConfigureNetworkDeviceOutcome { get; set; }
+
+    /// <summary>Canonical Network target and mutation-boundary evidence; omitted for unrelated calls.</summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public NetworkWriteExecutionInfo? NetworkWriteExecution { get; set; }
+
     /// <summary>Typed evidence for update_block_logic; omitted for unrelated methods.</summary>
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     public BlockImportOutcomeInfo? BlockImportOutcome { get; set; }
+
+    /// <summary>Canonical PLC target and mutation-boundary evidence; omitted for unrelated calls.</summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public PlcWriteExecutionInfo? PlcWriteExecution { get; set; }
 
     /// <summary>Partial HMI mutation evidence; omitted for unrelated methods.</summary>
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     public HmiWriteOutcomeInfo? HmiWriteOutcome { get; set; }
 
+    /// <summary>Canonical HMI target and mutation-boundary evidence; omitted for unrelated calls.</summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public HmiWriteExecutionInfo? HmiWriteExecution { get; set; }
+
     /// <summary>Typed VCI mutation evidence; omitted for unrelated methods.</summary>
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     public VciWriteOutcomeInfo? VciWriteOutcome { get; set; }
+
+    /// <summary>Partial library mutation evidence; omitted unless a saved close or renamed master copy fails.</summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public LibraryWriteOutcomeInfo? LibraryWriteOutcome { get; set; }
 
     /// <summary>
     /// Non-fatal degradation notes captured from the worker's Console.Error while THIS

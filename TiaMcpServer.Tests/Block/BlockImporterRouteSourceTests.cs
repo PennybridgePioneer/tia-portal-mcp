@@ -1,3 +1,4 @@
+using TiaMcpServer.Tests.TestSupport;
 using Xunit;
 
 namespace TiaMcpServer.Tests.Block;
@@ -8,7 +9,7 @@ public class BlockImporterRouteSourceTests
     [Fact]
     public void AllThreeTargetCallsAreBracketedInOrderAndUseOneOutcomeRunner()
     {
-        var source = ReadRepositorySource(
+        var source = RepositoryFiles.ReadSource(
             "TiaMcpServer.OpennessWorker", "Openness", "Block", "BlockImporter.cs");
 
         AssertBracketed(source,
@@ -18,7 +19,7 @@ public class BlockImporterRouteSourceTests
             "target.Group.Blocks.ImportFromDocuments(",
             "boundary.RecordReturnedResult(result.State == DocumentResultState.Success");
         AssertBracketed(source,
-            "scope.Source.GenerateBlocksFromSource(preflight.Target.UserGroup, GenerateBlockOption.None);",
+            "scope.Source.GenerateBlocksFromSource(target.UserGroup, GenerateBlockOption.None);",
             "boundary.RecordReturnedResult(BlockImportReturnedState.Success);");
         AssertBracketed(source,
             "scope.Source.GenerateBlocksFromSource(GenerateBlockOption.None);",
@@ -26,7 +27,7 @@ public class BlockImporterRouteSourceTests
 
         Assert.Contains("BlockImportCoordinator.Execute(", source, StringComparison.Ordinal);
         Assert.Contains("BlockImportCoordinator.ExecuteSource(", source, StringComparison.Ordinal);
-        var coordinator = ReadRepositorySource(
+        var coordinator = RepositoryFiles.ReadSource(
             "TiaMcpServer.OpennessWorker", "Openness", "Block", "BlockImportCoordinator.cs");
         Assert.Equal(1, Count(coordinator, "private static BlockImportResult RunOutcome"));
         Assert.Equal(3, Count(source, "boundary.BeforeSiemensCall();"));
@@ -36,7 +37,7 @@ public class BlockImporterRouteSourceTests
     [Fact]
     public void ExternalSourceLifecycleCallbacksBracketCreationAndRecordDeletion()
     {
-        var source = ReadRepositorySource(
+        var source = RepositoryFiles.ReadSource(
             "TiaMcpServer.OpennessWorker", "Openness", "Plc", "ExternalSourceScope.cs");
 
         AssertBefore(source, "observer?.BeforeCreateFromFile();", "ExternalSources.CreateFromFile(");
@@ -48,7 +49,7 @@ public class BlockImporterRouteSourceTests
     [Fact]
     public void CompileObservedPreservesBlockNamedAndAllPlcSelectionWithoutProseParsing()
     {
-        var source = ReadRepositorySource(
+        var source = RepositoryFiles.ReadSource(
             "TiaMcpServer.OpennessWorker", "Openness", "Block", "CompileChecker.cs");
 
         Assert.Contains("CompileObserved(", source, StringComparison.Ordinal);
@@ -63,7 +64,7 @@ public class BlockImporterRouteSourceTests
     [Fact]
     public void XmlAndSourceRoutesUseTheCommonFreshFinalReader()
     {
-        var source = ReadRepositorySource(
+        var source = RepositoryFiles.ReadSource(
             "TiaMcpServer.OpennessWorker", "Openness", "Block", "BlockImporter.cs");
 
         Assert.Equal(2, Count(source, "compileAllowed => ObservePostconditions("));
@@ -76,9 +77,43 @@ public class BlockImporterRouteSourceTests
     }
 
     [Fact]
+    public void DeferredFlagWithXml_IsValidationErrorBeforeReads()
+    {
+        var source = RepositoryFiles.ReadSource(
+            "TiaMcpServer.OpennessWorker", "Openness", "Block", "BlockImporter.cs");
+
+        const string guard = "if (deferCompilation && !string.Equals(format, SourceFormatNames.Source, StringComparison.Ordinal))";
+        AssertBefore(source, guard, "return ImportSource(");
+        AssertBefore(source, guard, "BlockImportCoordinator.ExecuteWithPreTargetOutcome(");
+        var guardStart = source.IndexOf(guard, StringComparison.Ordinal);
+        var guardEnd = source.IndexOf("return ImportSource(", guardStart, StringComparison.Ordinal);
+        Assert.Contains("WorkerFailureCategories.ValidationError", source[guardStart..guardEnd], StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void DeferredSourceRoute_SkipsCompileAndKeepsFreshFinalReader()
+    {
+        var source = RepositoryFiles.ReadSource(
+            "TiaMcpServer.OpennessWorker", "Openness", "Block", "BlockImporter.cs");
+
+        Assert.Contains("bool deferCompilation = false", source, StringComparison.Ordinal);
+        Assert.Contains("expectedContentHash, deferCompilation)", source, StringComparison.Ordinal);
+        Assert.Contains("deferCompilation: false,", source, StringComparison.Ordinal);
+        var observationStart = source.IndexOf("var compile = compileAllowed", StringComparison.Ordinal);
+        var observationEnd = source.IndexOf("return ObserveFinalState(", observationStart, StringComparison.Ordinal);
+        var observation = source[observationStart..observationEnd];
+        AssertBefore(observation, "? deferCompilation", "? BlockCompileObservation.Deferred()");
+        AssertBefore(observation, "? BlockCompileObservation.Deferred()", ": BlockCompileObservation.Observe(CompileChecker.CompileObserved(");
+        Assert.Contains(": BlockCompileObservation.Unavailable(report: null)", observation, StringComparison.Ordinal);
+
+        var dispatch = RepositoryFiles.ReadSource("TiaMcpServer.OpennessWorker", "Program.PlcDispatch.cs");
+        Assert.Contains("request.ExpectedContentHash, request.DeferBlockCompilation)", dispatch, StringComparison.Ordinal);
+    }
+
+    [Fact]
     public void XmlAndSourcePreflightDecorationEndsBeforeCoordinatorEntry()
     {
-        var source = ReadRepositorySource(
+        var source = RepositoryFiles.ReadSource(
             "TiaMcpServer.OpennessWorker", "Openness", "Block", "BlockImporter.cs");
 
         Assert.Equal(2, Count(source, "BlockImportCoordinator.ExecuteWithPreTargetOutcome("));
@@ -111,7 +146,7 @@ public class BlockImporterRouteSourceTests
     [Fact]
     public void OutcomeProjectionBudgetIncludesNullsLikeTheHostValidator()
     {
-        var source = ReadRepositorySource(
+        var source = RepositoryFiles.ReadSource(
             "TiaMcpServer.OpennessWorker", "Openness", "Block", "BlockImportOutcomeProjection.cs");
 
         Assert.Contains("PropertyNamingPolicy = JsonNamingPolicy.CamelCase", source,
@@ -153,18 +188,5 @@ public class BlockImporterRouteSourceTests
             index += value.Length;
         }
         return count;
-    }
-
-    private static string ReadRepositorySource(params string[] pathSegments)
-    {
-        var root = new DirectoryInfo(AppContext.BaseDirectory);
-        while (root is not null && !File.Exists(Path.Combine(root.FullName, "TiaMcpServer.slnx")))
-            root = root.Parent;
-
-        if (root is null)
-            throw new DirectoryNotFoundException("Could not locate the repository root.");
-
-        return File.ReadAllText(Path.Combine(new[] { root.FullName }.Concat(pathSegments).ToArray()))
-            .Replace("\r\n", "\n");
     }
 }

@@ -45,6 +45,17 @@ files explicitly through the existing guarded lifecycle pipeline. Content/compil
 and terminal-session operations remain deferred. See [the Multiuser boundary](SupportedOperations/MULTIUSER_OPERATIONS_SUMMARY.md) and
 [build boundary and qualification](development/building.md#generated-openness-references).
 
+### Engineering paths (`WindowsPath`)
+
+Paths from the MCP caller, startup options and TIA Portal always denote Windows locations, so
+host, worker and FakeWorker handle them through `TiaMcpServer.Contracts.Paths.WindowsPath`
+(Openness `FileInfo`/`DirectoryInfo` through `WindowsPath.FullNameOf`); local runtime paths keep
+`System.IO.Path`. On Windows every member calls the BCL (`IsPathFullyQualified` uses the ported
+BCL rule because netstandard2.0 lacks it), so production behaviour is unchanged. Off Windows,
+which only development and CI use, native `/…` paths keep host rules and Windows-shaped paths use
+`WindowsPathEmulation`; `WindowsPathParityTests` compare the two on the Windows CI job. See
+[ADR-0022](adr/0022-windows-path-semantics-off-windows.md).
+
 ## 2. Host startup and access modes
 
 `TiaMcpServer/Program.cs` handles four entry paths:
@@ -58,10 +69,16 @@ The access mode is resolved once at startup with this precedence:
 
 1. `--access-mode read-only|read-write|full`, `--read-only`, or `--read-write`
 2. `TIA_MCP_ACCESS_MODE`
-3. `read-write` by default
+3. `read-only` by default
 
 Malformed explicit access-mode arguments are rejected instead of silently
 falling back to another mode.
+
+`AccessModeParser` retains the source (`default`, `option`, or `environment`). Startup stderr
+appends it to the access-mode banner and prints an editing hint only for the default case.
+Doctor uses the same parser and suffix; JSON writes `accessModeSource` beside `accessMode`.
+An `OpennessWorkerClient` constructed without an explicit policy also defaults to read-only.
+See [ADR-0018](adr/0018-read-only-default-access-mode.md) for the default decision.
 
 The structured response budgets are resolved next by `Cli/PayloadBudgetParser`, per value:
 `--max-item-chars`/`--max-document-chars`, then `TIA_MCP_MAX_ITEM_CHARS`/`TIA_MCP_MAX_DOCUMENT_CHARS`,
@@ -84,15 +101,16 @@ for client limits and mutation recovery.
 
 ### Read-write mode
 
-Read-write exposes nineteen tools: seven observation tools, `bind_project`, `compile_check`,
-`network_write`, `plc_write`, `hmi_write`, `vci_write`, and six lifecycle tools. It permits `Observe`, `TemporaryExport`,
-`SessionSelection`, `Compile`, `ProjectMutation`, and `ProjectLifecycle`. The four domain write tools
-never elicit; every actual lifecycle call asks once through client form elicitation.
+Read-write exposes twenty-one tools: eight observation tools, `bind_project`, `compile_check`,
+`network_write`, `plc_write`, `hmi_write`, `vci_write`, `library_write`, and six lifecycle tools. It permits `Observe`, `TemporaryExport`,
+`SessionSelection`, `Compile`, `ProjectMutation`, and `ProjectLifecycle`. The four data write tools
+never elicit; `library_write` asks once only when a call contains a global-library lifecycle operation, and every actual
+project lifecycle call asks once through client form elicitation.
 Reads never bind, switch, or open; `bind_project` selects an already-open project.
 
 ### Full mode
 
-Full exposes the same nineteen tools and permits the same capabilities; it adds no tools or
+Full exposes the same twenty-one tools and permits the same capabilities; it adds no tools or
 operations. Lifecycle runs under policy without server elicitation. Block guards stop the call in
 every mode. PLC run/stop (`start_plc`/`stop_plc`) was removed; `OperationCapability.OnlineControl`
 remains as a reserved value with no operation and is permitted in no mode.
@@ -119,10 +137,10 @@ archives, or closes a project; never compiles;
 and never performs project-data mutations. It operates only on a project that
 is already open in the attached TIA Portal instance.
 
-The read-only surface contains eight tools: seven observations and `bind_project` for explicit
+The read-only surface contains nine tools: eight observations and `bind_project` for explicit
 session selection. Binding can switch the selected Portal/project without project mutation.
 
-Content tools act on the bound project only; with no verified binding (a configured `--project` is grounded by status first) they fail closed with `binding_conflict`; call `bind_project` first.
+Content tools act only through the verified binding: on the bound project and, for `library_read`, on Portal-scope objects of the bound Portal ([ADR-0015](adr/0015-portal-scope-reads-under-binding-gate.md)). With no verified binding (a configured `--project` is grounded by status first) they fail closed with `binding_conflict`; call `bind_project` first.
 Only `bind_project` and `open_project` accept a public `projectPath`; ordinary observation/read tools reject it as an unknown member and never use a path to open or switch projects.
 
 ## 3. Explicit MCP tool registration
@@ -136,6 +154,7 @@ Tool registration is explicit and mode-dependent. The host always registers:
 - `CrossReferenceReadTools`
 - `HmiReadTools`
 - `VciReadTools`
+- `LibraryReadTools`
 
 The shared `McpToolRegistration.WithAccessModeTools` helper registers these in read-write and full:
 
@@ -168,6 +187,7 @@ preview-only live V21 evidence are recorded in the
 | `network_read` | Execute up to 50 validated network observation operations. |
 | `hmi_read` | Execute up to 50 validated read-only WinCC Unified HMI operations on the structured contract. |
 | `vci_read` | Inspect standalone VCI workspaces, mappings and supported leaf formats. |
+| `library_read` | Execute up to 50 validated read-only library operations on global libraries of the bound Portal and the bound project's own library. |
 
 `execute_read_batch` was retired; its four operations moved to `plc_read` (`get_block_content`,
 `get_type_content`, `list_tag_tables`) and the standalone `read_cross_references`. See the
@@ -220,6 +240,7 @@ A deeper direct-Openness selector resolver and depth-pruned traversal remains a 
 | `plc_write` | Preview or apply up to 50 ordered PLC software writes (blocks, types, block groups, tag tables, tags, user constants) through the guarded pipeline. |
 | `hmi_write` | Preview or apply ordered Unified HMI tag and alarm writes. |
 | `vci_write` | Preview or apply ordered standalone VCI workspace, export, sync and mapping writes. |
+| `library_write` | Preview or apply up to 50 ordered global-library lifecycle, folder, master-copy and versioned PLC-type writes. |
 
 ### Lifecycle tools in read-write and full
 
@@ -259,7 +280,7 @@ The host passes its resolved access mode to the worker process. The worker runs
 `WorkerOperationAuthorization` before dispatching any request handler or
 calling Siemens APIs.
 
-Missing worker configuration preserves the historical read-write default.
+Missing worker configuration defaults to read-only.
 Explicit but malformed worker configuration fails closed to read-only, so an
 argument-propagation defect cannot silently enable mutations.
 
@@ -282,8 +303,8 @@ only to that complete worker identity, never to caller input alone.
 - open, create, and rebinding save-as bind to worker-reported ground truth;
 - close clears the binding;
 - explicit `bind_project` adopts an already-open project's verified identity in every mode;
-- ordinary reads and writes do not implicitly bind an unbound session; content tools act on the
-  bound project only and fail closed with `binding_conflict` when unbound (bind first);
+- ordinary reads and writes do not implicitly bind an unbound session; content tools are
+  gated on the verified binding and may also read Portal-scope global libraries of the bound Portal; they fail closed with `binding_conflict` when unbound (bind first);
 - a configured path is promoted only after a matching status response;
 - timeout, crash, worker restart, PID/path/generation drift, or a missing
   identity invalidates the binding and fails closed.
@@ -375,7 +396,7 @@ null and active connection observation `unknown` without a supported owner/endpo
 Explicit endpoint inventory has separate attachment/endpoint-scoped history; refresh timestamps
 do not create identity churn or prove an active-session reconnection. Capability descriptions
 grant no permission. Strict required-member/coherence decoding precedes existing 60,000-value
-and 180,000-document budgets. Current counts are 8/19/19 (read-only/read-write/full).
+and 180,000-document budgets. Current counts are 9/21/21 (read-only/read-write/full).
 PR4's [scoped live report](superpowers/acceptance/reports/2026-10-08-multiuser-pr4-live-verification.md)
 retains both failed noninteractive offline opens, UI-assisted success, restoration and
 unexecuted rows. Content/session/markings/mutations remain undelivered; see the
@@ -398,15 +419,25 @@ format, used by the worker, `PersistentWorkerTransport`, and the FakeWorker.
 `WorkerJson.Envelope` reads `WorkerRequest` and `WorkerResponse` (camelCase,
 case-insensitive) and writes responses with null members omitted;
 `WorkerJson.Request` writes requests with every member, null or not.
-`WorkerJson.SerializePayload` renders the `payload` document and writes null
-members unless the payload root carries `[LegacyNullOmission(reason)]`; a
-collection payload follows its element type. The marked set, and the reason each
-type has not switched yet, is pinned by `WorkerPayloadNullPolicyRegisterTests`
-(see [the JSON contract roadmap](roadmap/json-contract.md)).
+`WorkerJson.SerializePayload` renders the `payload` document with `ExplicitNullPayload`,
+writing null members except those explicitly declared conditional with
+`[JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]`. This applies to
+object roots and collection elements alike (see [the JSON contract roadmap](roadmap/json-contract.md)).
+
+Before the permissive envelope decode, `PersistentWorkerTransport` calls
+`NetworkPayloadContract.ValidateEnvelopeOutcome` on raw `configureNetworkDeviceOutcome` JSON.
+The conditional root name must have exact casing and appear at most once; a non-null value goes
+through the required-member worker-payload reader. Missing, unknown, wrongly cased, duplicate or
+malformed outcome members fail `protocol_error` without publishing the rejected evidence, before
+legacy normalization can fill or discard them. An absent or explicit-null outcome is allowed and
+leaves applied state unknown. Request/subset equality is checked later during typed projection.
 
 `OpennessWorkerClient` is the typed host facade. It constructs `WorkerRequest`
 objects, performs host authorization, invokes the transport, normalizes failure
 categories, caps warning output, and applies project-binding transitions.
+Both host and worker authorize operations through `OperationPolicyCatalog`;
+worker requests carry no confirmation flag. Lifecycle confirmation stays in
+the host's guarded pipeline before dispatch.
 
 The worker dispatch loop maps every method name to a focused Siemens operation.
 `Program.Execute` delegates exception mapping to `WorkerExecution` and retains response stamping. The actual
@@ -417,7 +448,27 @@ domains. An escaping `EngineeringException` also maps to `portal_lost` when the
 session observed unexpected disposal of a current Portal attachment during that
 execution. This uses cached event evidence, without native liveness calls or
 message matching. Deliberate detach, stale callbacks and earlier disposal do not
-qualify; ordinary engineering errors remain `worker_operation_failed`.
+qualify. For a mutation worker method (`ProjectMutation` in `OperationPolicyCatalog`, passed to
+`WorkerExecution.Execute` as `mutates`), an `EngineeringTargetInvocationException` that reaches the
+shared `WorkerExecution` classifier maps to `engineering_rejected`; the flag spans the entire method, including connection, identity and target checks before a native write. It does not prove a setter or create was reached. Any other engineering error, and a target-invocation error from a read
+method, remains `worker_operation_failed`. VCI's read-only `create_workspace` planning recheck
+deliberately calls `Classify` with `mutates:false`, so even a target-invocation exception there
+remains `worker_operation_failed` with engineering evidence despite the outer mutation method. Both carry `WorkerResponse.EngineeringError`
+(`EngineeringErrorInfo`: type, message bounded at 4,000 characters, inner chain bounded at eight).
+`WorkerExecution.Classify` and `Describe` are shared by this catch, Network configure wrap sites,
+`HmiWriteRun.Failure` and `VciFailureLog`. HMI wraps preserve both `EngineeringError` and the separate
+`HmiWriteOutcome` carrier through `WorkerOperationException`, `WorkerResponse` and `WorkerCallResult`.
+An HMI `WorkerOperationException` can carry a partial outcome without an engineering error; its
+original category is preserved, including a refusal raised after earlier setters completed.
+Configure stops at the first rejection and carries `ConfigureNetworkDeviceOutcome` through
+`WorkerOperationException`, `WorkerResponse` and `WorkerCallResult`; the host projects its typed
+`appliedSettings` onto the failed item. A wrapped failure with either `EngineeringError` or
+`HmiWriteOutcome` also passes the current-execution disposal check, as does a `VciWriteOutcome`
+whose category is not already `portal_lost`. `portal_lost` is decided first, carries no engineering
+error, and preserves any available partial configure, HMI or VCI outcome. An already classified VCI
+Portal-loss wrapper is preserved unchanged, including its `lastAttempted` context.
+Direct fatal loss after a partial configure
+has not been exercised live.
 Broad Network recovery, XML-bundle export, cached HMI liveness and
 Multiuser inventory catches exclude it through `OpennessExceptions.IsRecoverable`;
 Multiuser final identity checks preserve an original fatal body exception. The
@@ -431,7 +482,7 @@ Existing narrower property-read
 policies, typed post-mutation failures, cleanup warnings and completed-operation
 diagnostic stamping retain their contracts. VCI's writer keeps its outcome-bearing
 mapping; VCI read/plan use the shared boundary. See the
-[B-16/Q3 implementation and verification record](superpowers/plans/2026-10-19-worker-portal-loss.md)
+[B-16/Q3 live verification report](superpowers/acceptance/reports/2026-10-20-b16-q3-worker-portal-loss-live-verification.md)
 for offline qualification and scoped Network, PLC, VCI and local-session read
 evidence. The HMI discovery and stale-project cache fixes have offline regressions
 and a scoped installed-candidate read retest: loss, immediate cursor invalidation
@@ -445,17 +496,21 @@ directories and remove them in `finally` blocks.
 
 ## 7. Batch and network execution
 
-`PlcOperationCatalog` and `PlcWorkerInvoker` own the PLC read operations and the 14 `plc_write`
-operations, sharing one `PlcOperationRequest` between read and write.
+`PlcOperationCatalog` owns the PLC read operations and the 15 public `plc_write` operations,
+sharing one `PlcOperationRequest` between read and write. `PlcWorkerInvoker` handles the resolved
+execution requests; a public patch is normalized to `update_block_logic` before reaching it.
 `NetworkOperationCatalog` and `NetworkWorkerInvoker` own the nine dedicated network
 operations, including the Phase 4 subnet lifecycle operations (`create_subnet`,
 `update_subnet`, `delete_subnet`). Each domain validates against its own request type and
 catalog before a worker invocation; a new worker method belongs to its owning domain catalog.
 `BatchOperationCatalog` and `BatchWorkerInvoker` were removed with the generic batch tools.
 
-`OperationBatches` provides request-agnostic shared execution and
-payload-budget infrastructure to both domains. Its network call sites use network-specific
-payload-budget hints, such as narrowing `query`/`maxResults` or splitting a network batch.
+`OperationBatches` provides request-agnostic shared execution and payload-budget infrastructure.
+`Tools/BatchReadTool.RunAsync<TItem>` owns the common PLC, Network, HMI and VCI read flow:
+catalog validation, effective-mode access checks, verified binding, independent item execution,
+response budgeting and canonical delivery. Domain adapters retain their catalogs, invocation and
+typed projection callbacks, cursor handling and retry guidance. Network keeps its cached pagination
+executor; HMI captures the binding for cursor projection after each worker call returns.
 
 Both catalogs enforce a maximum of 50 operations and reject unknown operations, missing
 required fields, inapplicable fields, and invalid bounds before worker invocation.
@@ -491,29 +546,67 @@ registered tool is now structured; the three batch tools were removed rather tha
   properties, unmapped members, and case-mismatched names) and a repository-defined canonical
   serialization (recursive ordinal property ordering, preserved array order, explicit nulls,
   compact UTF-8). It is *not* an RFC 8785 claim — see the plan's Global Constraints.
+- Both the canonical serializer and its final `Utf8JsonWriter` use
+  `JavaScriptEncoder.UnsafeRelaxedJsonEscaping`. XML/SCL punctuation such as `<`, `>`, `&`,
+  `'` and `+`, and ordinary BMP text such as `äŁ漢`, are literal; quotes use `\"` rather
+  than `\u0022`. Required JSON escaping remains for backslashes and control characters;
+  non-BMP characters, U+2028/U+2029 and .NET's block-listed characters remain escaped.
+  This changes spelling, not decoded values, property ordering, explicit nulls or public
+  contract versions. See Microsoft's [character-encoding guidance](https://learn.microsoft.com/en-us/dotnet/standard/serialization/system-text-json/character-encoding#serialize-all-characters).
+  Treat this output as UTF-8 JSON or decoded data; it is unsuitable for direct embedding in
+  HTML or a script element.
+- Budget measurements still count canonical string characters against effective
+  `MaxItemChars`/`MaxDocumentChars` (defaults 60,000/180,000), with startup overrides and
+  domain-specific fixed limits unchanged. Reduced escaping can admit previously omitted
+  values or refused identities. The same helper serves host normalization and audit fields;
+  worker IPC (`WorkerJson`) and Openness import/export encoding are unchanged. Audit
+  `responseHash` still hashes the UTF-8 bytes of exact delivered `responseText`, so hashes
+  change when its spelling changes; existing audit records stay valid. PLC `contentHash`
+  continues to hash exported content and is unaffected by response escaping.
 - The same file provides the worker-payload reader, `DeserializeWorkerPayload<T>` and
   `NormalizeWorkerPayload<T>` (the latter returns the value, its canonical text and element, and
   runs an optional semantic validator). It applies the strict rules above plus
   `RespectNullableAnnotations` and a rule that every settable member is required, except a member
   declared `[JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]`. A rejected payload
-  throws `JsonException`, which the decoders turn into `protocol_error`. The rule applies to a
-  payload whose root writes explicit nulls, so the reader refuses (`InvalidOperationException`) a
-  root type, or an array root's element type, that carries `[LegacyNullOmission]`: that payload
-  omits nulls on the wire and cannot be read with required members. The reader does not check
-  collection elements, dictionary values or generic arguments, so the typed validators keep their
-  null-element checks alongside their semantic rules.
+  throws `JsonException`, which the decoders turn into `protocol_error`. Required-member checks
+  also apply inside nested objects and collection elements. Nullable annotation enforcement does
+  not check collection elements, dictionary values or generic arguments, so the typed validators
+  keep their null-element checks alongside their semantic rules.
 - A member the worker legitimately omits is conditional, marked `WhenWritingNull` and described
-  in `ConditionalMemberRegisterTests`. This includes optional I/O/pagination evidence and new
-  Network connection/root-count/immediate-verification evidence; the register is the authority.
+  in `ConditionalMemberRegisterTests`. This includes optional I/O/pagination and Network connection
+  evidence, and the carried partial `ConfigureNetworkDeviceOutcome` and `HmiWriteOutcome`;
+  the register is the authority.
 - `TiaMcpServer/Tools/StructuredToolResult.cs` renders one canonical JSON document and returns it
   as both the `content` text block and a detached `structuredContent` `JsonElement`, from a single
   `CanonicalJson.Serialize` call, so the two representations cannot drift apart.
+  SDK/client serialization of `structuredContent` or the outer JSON-RPC envelope is a separate
+  boundary and can escape characters again. The encoder controls canonical text, not every
+  transport byte or the client's model-facing representation; token and latency effects require
+  measurement in the actual client.
+- `TiaMcpServer/OperationBatches/OperationBatchReadResponse.cs` defines the shared read envelope
+  and tool-level error record. Rejections carry `batch:null` and MCP `isError:true`; a batch that
+  ran carries `error:null` and `isError:false`, even when individual items failed or were omitted.
+  The shared runner uses the same response composer for exact budget measurement and delivery.
 - `TiaMcpServer/OperationBatches/StructuredOperationBatch*.cs` provides the shared
   item/failure/omission/count/truncation batch model and a read/write execution engine whose
   stop decision covers `protocol_error` alongside ordinary worker failures.
   `StructuredOperationFailure.blockImportOutcome` is a conditional member on every structured
   tool's failure schema; it appears only on a failed `update_block_logic` content-import item.
-- Network and PLC read/write, and HMI writes, use version `1.0`, warnings arrays and explicit nulls.
+- `StructuredOperationFailure.engineeringError` is a conditional member on every structured tool's
+  failure schema. The worker supplies it on `WorkerResponse`; the host copies it into an item failure
+  in `WriteRun.RunItemAsync`, the one shared projection, only for a failed call that carries it, so
+  host-side rejections never have one. The worker exception mapping and PLC/Network/HMI/VCI write seams
+  describe which paths produce it.
+- `HmiWritePayloadContract` validates a carried `HmiWriteOutcome` and places it in a failed item's
+  typed `result`, including non-engineering categorized failures. This is separate from the
+  conditional `failure.engineeringError`; an outcome without that error still describes possible
+  mutation. Missing outcome evidence is not an empty applied-properties list.
+- `VciWritePayloadContract` validates success and carried failure outcomes with their bounded typed
+  leaf-failure lists. Rejected evidence becomes `protocol_error` and is never echoed. VCI outcome
+  evidence remains separate from conditional `failure.engineeringError` and can survive `portal_lost`.
+- Network/PLC/VCI reads use version `1.0`, HMI reads use `1.1`, Network, PLC and HMI writes use
+  `3.0`, and VCI writes use `2.0`,
+  with warnings arrays and explicit nulls.
   `CanonicalWriteSafety`, token preview DTOs, `WriteSafetyService`, `WriteSafetyTooling`,
   `SafetyRead` and the legacy write audit are retired.
 
@@ -640,30 +733,68 @@ from `reference-stubs/Siemens.Engineering.WinCCUnified/` and verified with the o
 
 ### HMI writes (`hmi_write`)
 
-`HmiWriteTools` registers nine typed create/update/delete operations for Unified tag tables, tags and
-discrete/analog alarms in writable modes. `HmiWriteCatalog` validates operation fields;
-`HmiWritePlanner` builds complete public-read evidence and `HmiWorkingState` applies caller-order
-effects. Dependent items re-plan before mutation. The initial delete-evidence cap is 200
-cross-reference queries for pre-existing removed tags, not a total-dispatch limit; dependent
-consequence rechecks are separate. Existing-tag rebinding that introduces new members cannot supply
-a later alarm in the same call: update, read tag/members, then make the alarm call separately.
+`HmiWriteTools` registers nine typed create/update/delete operations for Unified tag tables, tags
+and discrete/analog alarms in writable modes. `HmiWriteCatalog` validates operation fields.
+`HmiWriteDomain` uses `WriteExecution` under the pinned binding lease. On explicit dry run,
+`HmiWritePlanner` builds one initial public-read evidence set per HMI and `HmiWorkingState`
+simulates caller-order effects. The preview cap allows up to 200 cross-reference queries for
+pre-existing removed tags. Preview alone uses the `hmi_state_unverifiable` block guard and the
+`hmi_deletes_table_contents` and `hmi_deletes_referenced_tag` informational guards.
 
-`HmiWriteDomain` uses `WriteExecution` under the pinned binding lease, with no server
-elicitation, stop at first failure and no batch rollback. `HmiWriteVerifier` uses public readback and
-name-scoped Validate; it retains partial-update evidence, checks cleanup/deletion absence, follows
-rename effects and marks superseded items. Typed worker outcomes retain applied properties, the
-failed property and identity-checked create-cleanup status. Failed cleanup can leave an object.
+Apply forwards the original HMI selector and normalized write fields. Each worker item resolves the
+unique current Unified HMI, the existing target for update/delete, or the required group for table
+creation. Later items see changes made by earlier ones. Portal decides collision, placement and
+reference acceptance. The catalog requires `plcTag` with `connection` and `plcTag` or `dataType`
+on tag creation. Portal can accept a dangling reference, which a separate Validate call can
+diagnose. Apply returns `effects:[]` and omits the preview guards. It runs without server elicitation
+and stops at the first refusal or failure, leaving the preceding changes in place. The shared
+partial-write guard can describe changes that may have landed. See
+[ADR-0025](adr/0025-direct-hmi-apply-with-execution-evidence.md).
+
+The worker supplies internal execution evidence independently of the public outcome. It records
+the resolved device/software owner, object kind and applicable alarm kind, observed target names,
+and monotonic `none`/`possible` mutation state. It marks `possible` immediately before the first
+native mutator and retains that state through cleanup. A table delete probes current membership only
+for earlier successful tag identities from the same call. The host validates this evidence and
+uses `TrustedWriteVerifier` with `HmiVerificationPolicy`. Completed items are `trusted` or
+`superseded`. Observed old and new names support rename supersession, and captured tag members
+support table-delete supersession. Confirmed no-mutation refusals cannot supersede. Missing or
+unreliable evidence after possible dispatch leaves mutation possible. Failed or skipped items have
+no verification entry. Verification adds no post-write public reads, native read-back or Validate.
+
+Typed worker outcomes retain completed `appliedProperties`, the failed property and
+identity-checked create-cleanup status. A setter can mutate before throwing, so the failed property
+may be absent from `appliedProperties`; an empty list does not prove no mutation. Failed cleanup
+can leave an object. Native engineering rejections carry `failure.engineeringError`; categorized
+worker refusals can also carry an outcome, including cleanup after a create. Callers must inspect
+affected objects with `hmi_read`, run `validate`, and compile the HMI in the Portal UI after writes.
 Direct case-only tag rename exposes Siemens' setter failure; there is no hidden temporary rename.
 
-Worker requests use `WorkerRequest.HmiWrite`. The nine `hmi_*` mutation methods are ProjectMutation
+Worker requests use `WorkerRequest.HmiWrite`. The host requires `hmi-write-execution-evidence-v1`
+at worker handshake before any write can reach a worker. The nine `hmi_*` mutation methods are ProjectMutation
 operations and map to `hmi_write` through `ProjectCapabilityCatalog.OperationFor`; reads map to
 `hmi_read`. Every handler uses `WithEngineeringRoot`, supporting standalone and local-session
-`ProjectBase` roots. Connections must already exist; no compile, save, server refresh or check-in is
-implicit. Mutations invalidate that HMI's read snapshots. Tag rows gain `displayName`/`plcName`, and
-alarm rows gain kind-specific `triggerBitAddress`/`triggerAddress`, with explicit nulls and unchanged
-read version `1.1`. The write contract is `1.0`, using shared canonical serialization, typed payload
-decoding, budgets and exact-delivery audit v2 records; attempted failures keep typed state with
-root `error:null` and MCP `isError:false`.
+`ProjectBase` roots. Connection creation, compile, save, server refresh and check-in are separate
+actions. Mutation dispatch invalidates the resolved HMI's read snapshots. Tag rows include
+`displayName`/`plcName`; alarm rows include kind-specific `triggerBitAddress`/`triggerAddress`.
+The read contract is `1.1` and the write contract is `3.0`. Both use explicit nulls, shared
+canonical serialization, typed payload decoding and budgets. Writes record exact delivery in
+audit v2. After execution begins, failures keep item state in an `applied` response with root
+`error:null` and MCP `isError:false`.
+
+The [2026-10-30 scoped report](superpowers/acceptance/reports/2026-10-30-hmi-write-native-rejections-live-verification.md)
+covers the HMI write 2.0 candidates. It separates the 35 functional cases on installed
+`4.2.0-local.112.g96a28b7` from the focused R1
+partial-failure/supersedence check and manual UI, L5 and timing qualification on
+`4.2.0-local.113.g31d1a44`. Offline qualification passed
+7,644 default tests and 95.05% linked host/contracts line coverage. The maintainer accepted the
+manual compile queue as complete with six recorded R3 waivers: P10, P12-discrete, L1, L2 and L5
+compiled clean; L4 produced the expected two tag-reference errors and zero warnings. L5 local-session
+create/read/Validate/cleanup restored the complete inventory of seven tables, 72 tags and 78 alarms.
+No save or check-in was performed; `isModified` changed from `false` to `true`. The maintainer
+subsequently reported manual cleanup and the correct standalone project open. The timing archive
+and final restoration/hash checks passed. The recorded R1/R2/R3 qualification is complete with
+these waivers; it does not establish broader native fault or cleanup-failure coverage.
 
 `HmiSoftwareLocator` retains entries keyed by engineering root and explicit HMI name, but every
 locator call, including a cache hit, freshly resolves current project membership and selector
@@ -677,39 +808,144 @@ single-trace memory-return condition not met. No traversal-saving performance cl
 
 ### VCI reads and writes
 
-`VciReadCatalog` and `VciWriteCatalog` validate separate strict per-operation fields. Both tools
-share the canonical `1.0` batch contract, typed worker payload decoding and effective response
-budgets. The worker's `VciScopeResolver` expands Device-rooted PLC and Unified HMI selectors to
+`VciReadCatalog` and `VciWriteCatalog` validate separate strict per-operation fields. Reads retain
+contract `1.0`; writes use `2.0`, with canonical delivery, typed worker payload decoding and effective
+response budgets. The worker's `VciScopeResolver` expands Device-rooted PLC and Unified HMI selectors to
 leaves; it resolves HMI mapping paths through Device, `HmiSoftware` and `ScriptModule` ownership.
 Live Openness identities use `object.Equals`; ambiguous or unreadable owners never become guessed
 selectors. The public VCI capability is standalone-only: reads and `vci_plan` enter through
 `WithEngineeringRoot`, while all six writes use `WithActiveContext` for Portal access during import.
 
-`VciWritePlanner` uses one Observe `vci_plan` per independent item and re-plans an item after the
-nearest earlier same-workspace item. It never reads status. The guarded pipeline pins binding,
-executes items in order, stops after a failed item and records audit v2. The worker expands scopes,
-rejects occupied relative file keys and unsafe paths, then invokes native VCI only on leaves.
-Export checks mapping keys and target files again near the native call; the explicit scans grow
-with leaves × mappings. `sync_to_workspace` resolves current mapping/selector ownership and takes
+`VciWritePlanner` sends one Observe `vci_plan` for the first item per case-insensitive workspace.
+Later items have no inventory, counts, effects or evidence guards of their own, no `DependsOn`
+and no re-plan; operation info guards and the project-folder boundary remain. The call warns with
+dependent IDs. Planning never reads status. The guarded pipeline pins binding, executes items in
+order, stops after a failed item and records audit v2. The worker invokes native VCI only on leaves.
+Workspace conflict protection compares exact roots, case-insensitively and ignoring trailing
+separators. Nested roots are allowed; duplicate names reach native creation and a refusal can leave
+the requested empty root. Directory segments and containment remain guarded, while leaf filename
+policy retains only path-boundary/ADS checks. The length diagnostic counts the complete path up to
+259 characters, including `.xml`'s four characters or an eight-character reserve for other formats.
+
+Export performs containment checks around directory creation, without the former mapping-key or
+existing-file collision scans. Portal owns native overwrite, companion-file deletion and possible
+disruption of another mapping inside the authorized key directory. `sync_to_workspace` resolves
+current mapping/selector ownership and takes
 one plain `GetStatus()` reading immediately before each native synchronization. Import status
 prefiltering precedes one ExclusiveAccess transaction; each candidate's mapping and owner are
 re-resolved before native use, since import may recreate engineering objects. Sequential calls
 cannot make external remapping or status changes atomic; the import prefilter window remains.
 
-`VciWriteVerifier` checks mapping/workspace existence or absence, marks earlier same-workspace
-items `superseded`, and labels sync results `notStatusVerified`; it does not fetch status again.
+`VciFailureLog` retains up to 20 leaf failures in encounter order, with type/category evidence and
+messages cut to 500 characters; `failuresOmitted` counts further recorded failures, while result
+counts remain uncapped. Import prefilter failures are recorded before candidate synchronization
+failures, so there is no global scope-order guarantee. The first encountered/recorded failure
+determines the item category and native `engineeringError`, not necessarily the first selected
+leaf, unless a later top-level exception stops the operation. Non-native refusals
+have no engineering evidence. A rolled-back import can count every candidate failed while listing
+only the leaves that threw. Typed outcomes survive the shared Portal-disposal classification.
+
+`VciVerificationPolicy` uses one case-insensitive workspace key with `TrustedWriteVerifier` and
+no native read-back. Completed items are `trusted` or `superseded` by later attempted same-workspace
+items; an outcome-bearing failure can supersede earlier success, while a precondition refusal
+without an outcome cannot. Failed/skipped items have no entry. Callers inspect `vci_read` separately.
 Before each leaf the worker writes a request-matched breadcrumb. `portal_lost` invalidates binding
 immediately, while timeout/crash may attach the matching `lastAttempted` to the failure and audit.
 After context loss, explicit opening requires fresh zero-owner Portal evidence and exact target
 identity; no projectless response promotes to a verified project binding. The
 [VCI reference](SupportedOperations/VCI_OPERATIONS_SUMMARY.md) details operation fields, status
-decisions, path policy and retry limits; the [scoped report](superpowers/acceptance/reports/2026-10-16-vci-tools-live-acceptance.md)
-retains the failed frozen verdict and repaired-candidate evidence.
+decisions, path policy and retry limits. [ADR-0014](adr/0014-vci-write-native-rejection-contract.md)
+records the native-rejection/overwrite decision; the
+[current scoped report](superpowers/acceptance/reports/2026-11-01-vci-write-native-rejections-live-verification.md)
+keeps native observations, mixed timing results and untested crash/race/format limits separate.
+
+### Library reads (`library_read`)
+
+`library_read` is registered in every mode through `LibraryReadTools` on the shared batch-read path
+(`BatchReadTool`, `StructuredOperationBatchPayloadBudget`, `OperationBatchReadResponse`, contract `1.0`); there is no
+parallel response type, budget engine or dispatcher. `LibraryReadCatalog` validates the batch and
+`LibraryReadMethods` (in `TiaMcpServer.Contracts/Library`, Siemens-free) owns the five operations, the
+selector rules and the worker method names: `library_project_*` for the four project-scope operations and
+`library_list_global_libraries` plus `library_global_*` for the global ones. The host maps a flat
+`LibraryReadItem` to the worker-only `LibraryQueryInfo`. Every library method uses the bound route
+(`SendBoundProjectRequestAsync`, worker `WithActiveContext`), so a global read gets the bound Portal and the
+bound `ProjectBase` after the identity check; there is no Portal-only dispatch ([ADR-0015](adr/0015-portal-scope-reads-under-binding-gate.md)).
+All library methods are `Observe` and need a bound project.
+
+Global `inspect_library` can opt into `includeMetadata:true`; omitted/false performs no metadata
+getters and omits the conditional row member. Project true and the flag on another operation are
+validation failures. `LibraryMetadataReader` is shared with `create_global`: recoverable property
+failures produce explicit nulls, diagnostics and `complete:false`. Products/history retain at most
+100/50 entries with cap diagnostics; comments and languages remain whole and use the existing
+whole-value budget omission. Metadata collection adds no setters, operations or capability entries.
+
+Capability mapping stays in `ProjectCapabilityCatalog.OperationFor`: `library_project_*` map to
+`library_project_read` (`standaloneOnly`, so a local session gets `unsupported_capability`) and the global
+methods to `library_read` (`projectContent`, `notYetDelivered` on server projects), although those read
+Portal-scope libraries. `library_project_read` is a capability label, not a tool name.
+
+Every operation returns one typed `LibraryPageInfo`, decoded by `LibraryPayloadContract` through the
+worker-payload reader (`protocol_error` otherwise, never echoed) and projected to `LibraryPageResult`.
+Paging reuses HMI's generic core: `PageSnapshotStore<T>` and `SnapshotPager` in the worker, with a separate
+`LibraryReader.SharedSnapshots` store (at most four snapshots, ten idle minutes), so library and HMI scans never
+evict each other. The first page of a paged scan enumerates every row in its defined order and freezes it;
+continuations read values live. The host seals `{snapshotId, operation, queryHash, offset, hostBinding}` into
+`nextCursor` with `LibraryPageCursorCodec`, on the shared `AuthenticatedCursorProtector`, and
+`LibraryWorkerInvoker` checks it before any worker call (`invalid_cursor`, `cursor_filter_mismatch`,
+`cursor_binding_mismatch`); the worker adds `snapshot_unavailable` and `cursor_snapshot_mismatch`.
+`list_global_libraries` enumerates `GetGlobalLibraryInfos()`; the other global operations resolve only opened
+libraries (exact name or case-insensitive full path). The worker raises `binding_conflict` only for identity
+or Portal-attachment loss and never opens, retrieves, saves, closes or changes a library. Operation reference:
+[Library operations summary](SupportedOperations/LIBRARY_OPERATIONS_SUMMARY.md).
+
+### Library writes (`library_write`)
+
+`library_write` is an `IWriteDomain` (`LibraryWriteDomain`) on `Safety/Pipeline`. `LibraryWriteCatalog` validates 1-50 flat `LibraryWriteItem`s through `LibraryWriteMethods.Validate`; the 22 closed operations include global-library lifecycle, folders, master copies, eight type operations and two global metadata operations. There are 16 global mutation methods, 14 project mutation methods and two Observe plan methods (32 total); tool discovery remains 9/21/21. `LibrarySelectorRules` shares library, name/GUID type and number/GUID version selectors with `library_read`. The shared run mutates in caller order, stops at the first failure and never rolls back the batch or replays. Contracts remain write `2.0` and read `1.0`.
+
+Three hooks preserve the shared pipeline. `ConfirmsCall(items)` defaults to `ConfirmsEveryCall`, with library calls prompting once only for global-library lifecycle in read-write. `CapabilityOperations(items)` defaults to `[ToolName]`, with library items gated individually as `library_global_*` to `library_write` or `library_project_*` to standalone-only `library_project_write`; any unsupported item refuses the whole call before worker activity. `PlansBeforeApply(items)` defaults to true and returns false for libraries and PLC. Planning still runs for every dry run and prompting call. The hook is safe only for domains without acknowledge guards; other domains keep their existing planning behavior. See [ADR-0016](adr/0016-library-write-staging-and-lifecycle-prompt.md) and [ADR-0017](adr/0017-library-writes-apply-without-planning.md).
+
+`LibraryWritePlanner` makes one Observe plan call per item only when required. Planned calls can describe targets created earlier with `createdByItem`; a library created/opened/retrieved by a lifecycle item is used in a later prompting call. Unplanned apply returns `effects:[]`: each worker mutation resolves its target and runs tool-owned checks beside its native call, so later items can consume earlier creations. A collision or missing target fails that item after earlier mutations rather than blocking the whole call. `LibraryWriteTargets`, `LibraryWritePlanReader`, `LibraryWriter` and `LibraryTypeWriter` own resolution, preview evidence and mutation.
+
+`create_type` uses `ExclusiveAccess` and one project transaction to replace a plain FB, FC or PLC UDT with a linked library instance. It exports to operation-owned storage, deletes the source, calls `Types.CreateFromDocuments`, checks linkage and commits; failure rolls back the conversion. `create_type_version` resolves a project type through a PLC instance, compares its fresh export to the `plc_read` hash and stages SimaticML XML for `Versions.CreateFromDocuments` without a test-environment argument. `replaceInWork` controls native replacement. Release never creates/releases dependencies automatically. Release, set-default and synchronization report default changes and never restore the prior default. A compile-first workflow is recommended for library-placed PLC objects. Portal can require compilation for inconsistent instances, although current uncompiled-instance exports also succeeded; use a fresh content hash rather than inferring exportability from compilation state. Managed version changes use the library version workflow; direct `plc_write` replacements reach Portal and may remove library linkage.
+
+Global-library lifecycle is Portal-scope and has no worker-owned/borrowed distinction. Its existing binding lease already carries and rechecks the Portal process id. Library/type identities and conditional `type` details travel in typed success results and `LibraryWriteOutcomeInfo`; `PersistentWorkerTransport` validates raw `libraryWriteOutcome` before the permissive reader. `LibraryVerificationPolicy` derives keys from resolved library/folder/master-copy/type/version identities. `TrustedWriteVerifier` marks completed items `trusted` or `superseded`; it performs no additional native read-back. Type writers supply native receipt evidence separately. An attempted failure without outcome falls back conservatively to library-level supersession, except when it is a precondition refusal. Delete scans are preview/planned-call evidence; native apply decides deletion. Hazards, default behavior and verification scope are in the [library operations summary](SupportedOperations/LIBRARY_OPERATIONS_SUMMARY.md#writes-library_write).
+
+`AuthorMetadataRules` in Contracts/Shared caps `create_global` and `release_type_version` authors at
+255 UTF-16 code units before host dispatch and defensively before native calls; accepted text is
+unchanged. Creation additionally requires nonblank supplied text. Omitted creation author keeps the
+typed overload; supplied author uses engineering-composition parameters. Every successful creation returns
+conditional `metadata`. A later unexpected metadata-getter failure preserves captured identity in
+`libraryWriteOutcome.library` when available, so callers inspect before retrying. Elicitation for a
+read-write creation includes its author.
+
+`library_global_set_comments` and `library_global_set_languages` resolve an already-open global library
+in the bound Portal. `LibraryMetadataWriter` uses one `ExclusiveAccess` and library transaction per item:
+resolve all native targets, capture the before-state, mutate, compare exact end-state, check `CanCommit`,
+then `CommitOnDispose`. Comment checks preserve every unnamed comment and all language settings;
+language checks preserve existing comments/active languages and permit only requested activations,
+including automatic activation for requested editing/reference languages. Successful results carry
+`library` and conditional `metadataChange`; plans/effects carry intended changes, and captured failure
+outcomes carry observations made before rollback. This is the only native postcondition read; shared
+verification uses metadata-specific supersession keys and makes no additional RPC.
+
+There is no reread after failure. A normally disposed failed transaction rolls back; an exception during
+commit or scope disposal leaves state unknown and carries no outcome. Inspect global `inspect_library`
+with `includeMetadata:true` before retrying. Portal decides support and write protection: tested read-only
+comments produced `worker_operation_failed`/`EngineeringNotSupportedException`, while language activation
+produced `engineering_rejected`/`EngineeringTargetInvocationException`; `portal_lost` still wins. No native
+support catalogue, read-only guard or fixed comment cap is added. Host text admission and whole-value
+delivery use the effective shared budgets. Metadata changes dirty the library without saving it; last
+writer wins, language removal is absent, and library language changes do not alter released type-version
+languages. See [ADR-0019](adr/0019-library-metadata-transactions.md), the
+[operation contract](SupportedOperations/LIBRARY_OPERATIONS_SUMMARY.md#comment-and-language-edits),
+[native probes](superpowers/acceptance/reports/2026-11-09-library-metadata-pr-b-native-probes.md) and
+[built-MCP acceptance](superpowers/acceptance/reports/2026-11-09-library-metadata-pr-b-live-verification.md).
 
 ### Typed Network payload registry
 
 `TiaMcpServer/Network/NetworkPayloadContract.cs` is the decoder of direct public Network worker
-success payloads. It maps each of the nine network operations to exactly one declared CLR result type
+success payloads and carried failed-configure outcomes. The transport validates a raw carried
+outcome before legacy envelope decoding (§6). The registry maps each of the nine network operations to exactly one declared CLR result type
 (`HardwareConfigInfo`, `CatalogEntryInfo[]`, `AddDeviceResultInfo`,
 `ConfigureNetworkDeviceResultInfo`, `NetworkObjectListInfo`, `NetworkObjectInspectionInfo`, and
 `SubnetLifecycleResultInfo` — the last shared by `create_subnet`, `update_subnet`, and
@@ -788,31 +1024,49 @@ error path and has no write audit. Entered validation/binding/guard denials have
 error and one audit. Aggregate encoded-ID/protected-core admission runs before binding; it retains
 the existing 256-character per-ID limit, without a smaller per-ID or raw-character aggregate rule.
 
-`NetworkWritePlanner` reads ordinary typed hardware, resolves exact targets and records complete
-node/subnet/IO relationship evidence. Unknown inventory is not empty. Connected deletion fires
+`NetworkWritePlanner` serves preview. It reads one ordinary typed hardware snapshot, resolves exact
+targets and records node/subnet/IO relationship evidence. Incomplete discovery fails planning with
+`worker_operation_failed`. Connected deletion fires
 `network_delete_connected_subnet` (`info`); incomplete consequences fire `network_state_unverifiable`
-(`block`). Both satisfaction fields are null. Blocks cannot be overridden in any mode.
+(`block`). Both satisfaction fields are null, and the dry run stays in phase `preview`.
 
-Planner `currentSettings` come from an exact node/subnet `inspect_network_object`, so they carry real
-Openness source/access; the snapshot fallback is `modeled`/`unknown`. A requested `pnDeviceName` on a
-node that auto-generates its name fails planning with `validation_error` unless
-`pnDeviceNameAutoGeneration:false` is supplied.
+Planner `currentSettings` are plain strings/nulls from that snapshot, with no per-item inspection
+or source/access metadata. Auto-generation and PROFIBUS attribute values absent from the snapshot
+are null. The PN-name planning pre-check is retired; callers can request auto-generation off before
+the name setter in the same item. Network plans declare no dependencies and `ReplanAsync` throws
+if called. Preview delete effects describe the connections present when the snapshot was collected.
 
-`NetworkWriteVerifier` retains immediate applied-setting evidence before later deliberate changes,
-then reads the effective attempted prefix. Sparse skipped settings fail the item/call while keeping
-the typed result; each skipped setting gets a final preservation check against its pre-write value.
-Verification `identity` is the typed `NetworkMutationIdentityInfo`, and `finalChecks[]` are
-`NetworkFinalCheck` records with a typed `subject`, never interpolated names. The IO relationship is
-checked as scalar `IoSystemSubnet`/`IoSystemNumber`. Subnet-only moves do not imply IO detach/attach:
-an earlier explicit IO expectation remains unless explicitly superseded or removed by designed
-deletion consequences, so unexpected side effects can conservatively fail final verification.
-`verification.success` covers evidence only; execution failure stays in batch/root `success`.
-Root `project.Devices.Count` is separate from exact preservation of grouped/ungrouped devices/nodes.
+Apply uses the direct path in `WriteRun` under the pinned lease. The host forwards the original
+validated selectors to the five existing worker methods. The worker resolves current identities and
+dependencies per item and checks them immediately before mutation. Apply emits `effects:[]` and
+omits preview-only guards. Selector preparation and recovery-budget refusals after entry are ordered
+item failures, including when the first item fails. Validation, access and initial binding denials
+remain root errors.
 
-`NetworkWritePayloadBudget` bounds the complete canonical document at 180,000 characters and each
-value at 60,000 (the configured budgets; defaults shown). It omits whole effect/result/verification values, preserves IDs/guards/outcome
-summaries and uses shared omission metadata. Diagnostic strings over 512 canonical encoded
-characters are replaced whole, never raw prefixes; collections can be dropped whole under pressure.
+Network uses `TrustedWriteVerifier<NetworkOperationRequest>` with `NetworkVerificationPolicy`.
+Successful items receive `trusted` or `superseded` from identities observed during execution.
+Node keys nest under their device key, and a successful subnet or IO-system connection also keys
+that subnet, so a later change to the device or subnet supersedes it.
+When the device creator completes and cannot read back the actual name, it returns the fallback
+name with a warning. The item is `trusted` and contributes no observed identity key.
+Failed and skipped items have no entry. Internal mutation state starts at `none` and advances to
+`possible` immediately before the first mutating native boundary. A confirmed no-mutation failure
+cannot supersede. A sent or uncertain call without usable execution evidence stays possibly mutated.
+The host validates the conditional worker envelope before permissive decoding, and the worker
+handshake requires support for Network execution evidence. Verification performs no read-back.
+Configure failure can retain typed `deviceName`, `appliedSettings`, `messages` while
+later setters and batch items remain unattempted. Execution failure stays in batch/root `success`;
+`verification.success` is the conjunction of entries and may be true even with an empty list after
+a failed first item. Worker immediate verification, skipped settings, final checks and device-count
+assertions are retired. The shared policy algorithm is described in the pipeline section below.
+
+`NetworkWritePayloadBudget` uses the effective limits for the complete canonical document and
+each value (180,000 and 60,000 characters by default). Admission reserves the actual-apply shape and each configure item's
+potential carried failure result before binding, so an unfit request is refused before any item runs. A preview's guard and
+effect reserve is checked after binding, before the hardware snapshot read, and again with the planned effects. Diagnostic compaction and omission of optional details
+preserve its `deviceName` and applied settings. Omitted effect/result/verification values retain
+IDs and compact summaries with shared omission metadata. Diagnostic strings over 512 canonical
+encoded characters are replaced whole. Diagnostic collections can be dropped whole under pressure.
 Root `omission` is explicitly null when complete. Incomplete evidence delivery makes root success
 false without changing actual execution/item/verification truth. Attempted calls stay `phase:applied`,
 `error:null`, MCP `isError:false`. Recover by `network_read` with original exact selectors; omission
@@ -821,28 +1075,42 @@ while audit items retain execution truth. Actual read-write confirmation is `non
 is `policy`; dry runs/denials are `none`. No Network server elicitation is attempted.
 See the [Network reference](SupportedOperations/NETWORK_OPERATIONS_SUMMARY.md#network_write-envelope).
 
+The four guarded-write budgets (`network_write`, `plc_write`, `hmi_write`, `vci_write`) share
+`GuardedWriteResponseBudget` in `Safety/Pipeline` for diagnostic omission bookkeeping, canonical
+sizing, the ordered document-omission loop and protected-core construction; each domain's
+`*WritePayloadBudget` remains an adapter that owns its projections and omission priority.
+Diagnostic omission metadata reports the call's resolved document limit, except Network's ordinary
+512-character diagnostic cap, which reports `512`. Admission reserves the worst-case guard shapes
+before binding, using the longest encoded ID, with `N` items:
+
+| Domain | Guard reserve | Diagnostic policy | Document-root omission priority |
+| --- | --- | --- | --- |
+| PLC | `2N+1` | Preserve diagnostics while they fit; compact under pressure | Content diffs, shared compile reports, failure import outcomes, verification operations, whole effects; size descending, request-order ties within each priority |
+| Network | `2N+1` | 512-character cap first, then full compaction under pressure | Early batch-result pass retaining recovery evidence; verification checks before effects, then size descending with request-order ties |
+| HMI | `4N+3` | Compact only on document/item pressure; includes `CleanupMessage` | Verification operations, then effects largest first with request-order ties |
+| VCI | `5N+5` | Compact only on document/item pressure | Verification operations, then effects largest first with request-order ties |
+
+Under item pressure PLC drops an effect's content diff before the whole effect. The reserves are
+upper bounds: for HMI, blockers stop a call at 4N, while an applied call has at most 2N+1 guards.
+Shared PLC calls additionally reserve one worst-case compilation entry per eligible import before
+grouping, including the encoded ID and selector. Compile reports have independent item/document
+roots, so omitting one cannot drop a verification content hash. Their omissions use `compile_check`
+guidance and retain the existing incomplete-delivery success semantics.
+
 ### Exact host-to-worker selector boundary
 
-Selector resolution happens **twice, independently, on both sides of the process boundary** —
-this is defense-in-depth, the same pattern used for read-only access enforcement (§4):
+Preview uses `NetworkIdentityResolver` in the host to resolve selectors from a `HardwareConfigInfo`
+snapshot and produce `NetworkWriteTargetEvidence` for the effects. Apply sends the serializable
+selectors to the worker. Configure resolves the exact current device, interface, node and requested
+dependencies. It retains the supplied owner constraints, qualifies the resolved identity and
+rechecks it before the first setter. IO-system selection requires its connector before any setter.
 
-- **Host side** (`TiaMcpServer/Network/NetworkIdentityResolver.cs`): resolves device, node,
-  subnet, and IO-system identity from a `HardwareConfigInfo` snapshot the host itself just read.
-  This resolution produces the `NetworkWriteTargetEvidence` retained in guarded effects and
-  preview responses — it never touches Siemens Openness.
-- **Worker side** (`TiaMcpServer.OpennessWorker/Openness/Network/NetworkDeviceConfigurator.cs`):
-  independently matches the same `deviceName`/`nodeId` selector against live Openness objects at
-  the moment of the actual write, walking every nested device item and network interface.
-
-Both sides apply the identical rule: a selector that matches zero, more than one, or a candidate
-whose own identity could not be read all fail closed rather than
-resolving to a first match, a first node, or a name-only guess. The host never forwards a
-pre-resolved object reference to the worker — only the caller's own `deviceName`/`nodeId` (and,
-where applicable, `subnetId`/IO-system `number`) cross the process boundary, so the worker's
-independent resolution is a real second check, not a formality. Host preflight misses are
-`target_not_found`/`target_ambiguous`, an unsupported or blank subnet `NetworkType` is
-`target_kind_unsupported`, and an unreadable snapshot is `worker_operation_failed`.
-`postcondition_failed` is only late worker-side drift and failed/unverified postchecks.
+Both paths fail closed when the relevant selector matches zero or several objects, or when competing
+identities cannot be read. A missing target gives `target_not_found`, multiple matches give
+`target_ambiguous`, and an unreadable identity namespace or preview snapshot gives
+`worker_operation_failed`. A lifecycle target with blank or unsupported `NetworkType` gives
+`target_kind_unsupported`. `postcondition_failed` covers late worker-side drift, ignored subnet
+rename and unreadable created subnet identity.
 
 Live Openness wrappers are not reference-stable: the same engineering object can surface as two
 distinct CLR instances. Worker identity comparisons (node owner resolve-back, subnet connection evidence,
@@ -884,10 +1152,6 @@ diagnostic independent for every requested name. Public values use only `null`, 
 `boolean`, `integer`, `number`, or `enum`; unsupported CLR objects become `unrepresentable` and
 are never serialized through arbitrary `ToString()` output.
 
-The worker-only `probe_network_object_attributes` method exists solely for the explicitly
-authorized Phase 3 raw-metadata acceptance mode. It is read-only and absent from
-`NetworkOperationCatalog`, the public MCP schema, and host dispatch.
-
 ### Phase 4 subnet lifecycle seam
 
 Phase 4 adds `create_subnet`, `update_subnet`, and `delete_subnet` to `network_write` without a new
@@ -896,10 +1160,11 @@ MCP tool, reusing every existing seam described above rather than adding a paral
 ```text
 network_write request
   -> strict catalog validation
-  -> current subnet resolution and canonical safety binding
-  -> worker request
+  -> verified binding and worker request
+  -> current subnet resolution for update or delete
   -> SubnetLifecycleService transaction
-  -> post-read/device-count assertion
+  -> transaction-local identity recheck and native mutation
+  -> requested rename check before commit
   -> minimal typed canonical result
 ```
 
@@ -909,44 +1174,44 @@ network_write request
   range/enum value. `NetworkSubnetDefinition` and `NetworkSubnetChanges` are strict nested DTOs
   with no writable `subnetId` and no writable `networkType` on update. Update and delete require
   `target.kind` to be exactly `"subnet"` (ordinal comparison) and a nonblank `subnetId`.
-- **Current subnet planning** (`NetworkIdentityResolver`, `NetworkWritePlanner`): creation
-  identity is request-derived; update/delete use exact ordinal subnet IDs with no name/index
-  fallback. Guarded effects retain resolved identities and complete affected-node evidence.
+- **Subnet preview** (`NetworkIdentityResolver`, `NetworkWritePlanner`): creation identity is
+  request-derived. Update and delete effects retain exact ordinal subnet IDs, with complete
+  affected-node evidence for a delete preview.
 - **Worker request** (`TiaMcpServer.Contracts/Worker/WorkerRequest.cs`,
   `TiaMcpServer/Worker/OpennessWorkerClient.cs`, `TiaMcpServer/Network/NetworkWorkerInvoker.cs`):
   production fields `SubnetName`, `SubnetNetworkType`, `SubnetHighestAddress`,
   `SubnetTransmissionSpeed` (plus the existing `SubnetId` for update/delete) are forwarded through
   three explicit typed client methods, classified `ProjectMutation` in `OperationPolicyCatalog` and
-  denied in read-only mode before any worker call. These fields are distinct from the `Probe*`
-  fields reserved for the internal mutation-probe evidence fixture; production calls never populate
-  a `Probe*` member.
+  denied in read-only mode before any worker call.
 - **`SubnetLifecycleService` transaction**
   (`TiaMcpServer.OpennessWorker/Openness/Network/SubnetLifecycleService.cs`): each of `Create`, `Update`,
   and `Delete` opens exactly one `ExclusiveAccess`/`Transaction`, performs every requested setter,
   and calls `CommitOnDispose()` only after every setter succeeds. Subnet lookup is ordinal, exact-one
   `SubnetId` matching with no fallback to `Name`, index, or connected device. Late zero or multiple
-  worker matches fail as `postcondition_failed`. Delete resolves and type-checks the target inside
-  its transaction, captures a nonblank name from that same object, and only then calls `Delete()`;
-  the mutation cannot use a pre-transaction subnet object. This file is a
-  distinct production implementation from `SubnetLifecycleMutationProbeService`, the internal-only
-  evidence probe behind `probe_subnet_lifecycle_mutations` — the probe is absent from
-  `NetworkOperationCatalog`, the public MCP schema, and host dispatch, exactly like Phase 3's raw
-  metadata probe.
-- **Post-read/device-count assertion**: after the transaction is disposed, the service re-reads the
-  target subnet (or confirms its absence for delete) and re-reads `project.Devices.Count`; any
-  mismatch — including a changed device count — fails with `WorkerFailureCategories.PostconditionFailed`
-  rather than reporting success, and the service never retries automatically.
-- **Typed canonical result** (`SubnetLifecycleResultInfo`): required core `subnetId`, `name`,
-  `networkDeviceCount`, `networkDeviceCountUnchanged`, plus conditional worker `verification`
-  required on the guarded public path. Strict projection preserves failed/unverified postchecks
-  as attempted failures. Root count means `project.Devices.Count`; grouped/ungrouped node/device
-  preservation and detached relationships receive independent identity checks.
+  worker matches fail as `postcondition_failed`. Update and delete first resolve the ID and
+  supported type before the transaction, then require the same object and type inside the
+  transaction. For a requested rename, `Update` compares its already-captured name with the request
+  using ordinal equality before requesting commit. A mismatch fails as `postcondition_failed`
+  without committing the update. Delete captures a nonblank name from the transaction-local object
+  before calling `Delete()`.
+- **Identity and completion**: create captures the native ID before commit and returns the requested
+  name; an unreadable ID is `postcondition_failed` after commit. Update returns its transaction-local
+  name; delete returns the identity captured before deletion. There is no post-transaction
+  target/count/preservation read-back or automatic retry.
+- **Typed canonical result** (`SubnetLifecycleResultInfo`): required `subnetId`, `name` only. Failed
+  subnet items have `result:null`; shared root verification records completed calls as `trusted`
+  or `superseded` without adding worker verification.
 
-The connected-subnet delete path is implemented through this seam without deleting devices;
-the worker and host capture affected identities/consequences for guards and postchecks. The
-service never calls `Project.Save()` or triggers a hardware compile. Current-candidate live acceptance
-is pending; the dated Phase4 evidence below is historical and does not qualify this migration. Focused static gates verify
-the repaired contract. A historical Phase 4 run applies only to its recorded older commit. The
+The connected-subnet delete path preserves devices. The host captures affected identities and
+consequences for preview guards. The service never calls
+`Project.Save()` or triggers compilation. The [2026-10-29 scoped report](superpowers/acceptance/reports/2026-10-29-network-write-native-rejections-live-verification.md)
+records installed candidate `75c0568` contract 2.0 offline qualification and 17 passing expected live outcomes, including
+the L3 ignored rename. Its mixed-property rollback and native write-interruption limits remain
+unverified. The later host-only raw-outcome validation/tool-help follow-up is verified separately
+offline and adds no installation, native execution or timing evidence. Contract 3.0 installed
+acceptance is pending. TIA hardware compilation owns duplicate IP detection. Public
+`compile_check` compiles PLC software.
+A historical Phase 4 run applies only to its recorded older commit. The
 first current-revision live attempt on 2026-09-23 stopped at a TIA safety-permission rejection of
 connected Ethernet deletion. The fresh 2026-09-24 guarded public rerun passed all eight lifecycle
 operations, including both connected deletes; a separate final read observed zero subnets and 81
@@ -956,16 +1221,11 @@ IO-system attributes, and its root count of 10 has no independent pre-Apply base
 `docs/superpowers/acceptance/reports/2026-09-21-network-phase4-current-revision-live.md` for the
 observed run.
 
-### Phase 5 temporary IO-system qualification probe
+### Phase 5 qualification evidence and retired Network probes
 
-`probe_io_system_qualification` is a temporary worker-only diagnostic, classified as a project
-mutation and absent from the public MCP schema, host dispatch, and `NetworkOperationCatalog`.
-Its `inspectOwner` mode checks that an IO system has exactly one controller interface
-`DeviceItem` owner. The effectful modes separately prove the deepest strict ancestor
-`DeviceItem` that directly hosts the unique master `PlcSoftware` through
-`SoftwareContainer` and exposes `ICompilable`; they compile that hardware item, not the
-interface owner or containing `Device`. Missing or ambiguous owner, PLC role, compiler
-service, or pre/post identity continuity stops the operation. An applied change commits before post-read and hardware compile; a known post-commit failure must not be reported as rollback.
+The worker-only `probe_network_object_attributes`, `probe_io_system_qualification`, and
+`probe_subnet_lifecycle_mutations` routes are retired. Their historical acceptance reports and
+raw evidence remain available; they do not provide a runnable worker route.
 
 The 2026-09-26 worker-only V21 matrix verified distinct owner and compiler targets for PN-B
 and DP-B, baseline hardware compiles, and bounded one-field edit/restoration evidence. It
@@ -975,10 +1235,12 @@ committed edit made linked PN-name evidence unavailable, and excluded
 `MaxNumberIWlanLinksPerSegment` because the fixture reported `unknownAttribute`.
 The [historical acceptance report](superpowers/acceptance/reports/2026-09-24-network-phase5-pr2-qualification.md)
 records the qualification limits and final clean reopen; the
-[qualified contract](superpowers/specs/2026-09-24-network-phase5-qualified-contract.md)
-is input to later public slices. This diagnostic has no public safety token or write audit,
-and `update_io_system` is not shipped. Retire the probe with the final live-harness cleanup
-after the later public acceptance work.
+[qualified contract](adr/0003-network-domain-identity-and-subnet-lifecycle.md)
+is input to later public slices. `update_io_system` is not shipped and requires its own
+guarded-pipeline implementation and scope-specific public-path live acceptance. Future IO-system
+work can use the preserved evidence, but cannot call the retired qualification route. No failed
+hardware compile was induced in that qualification; a known post-commit failure must not be
+reported as rollback.
 
 ## 8. Write safety
 
@@ -986,6 +1248,12 @@ Lifecycle, Network, PLC and HMI writes use the guarded single-call pipeline desc
 Lifecycle read-write confirms every actual call; Network, PLC and HMI have no server elicitation. No
 tool uses safety tokens. Client permission prompts and accepted elicitation do not establish that a
 human saw the consequence.
+
+Across write domains, semantic acceptance and explicit refusals belong to TIA Portal. A native-behavior
+guard requires independent evidence of a Portal crash or silent failure to perform the requested
+operation, scoped to that condition. Modal refusal, successful unlinking and an untested combination
+alone do not justify a behavior block. Request, access, binding, stale-content and target-identity
+protections remain separate requirements. See [ADR-0021](adr/0021-native-evidence-before-write-guards.md).
 
 ### MCP tool annotations
 
@@ -1012,35 +1280,209 @@ cleanup and automatic opener replay remain absent.
 
 ### PLC writes (`plc_write`)
 
-`PlcWriteDomain` implements the guarded runner with `ConfirmsEveryCall=false` and only `block` and
-`info` guards (`PlcGuardDefinitions`), so no mode and no dry run elicits. Audit confirmation is
-`none` in read-write and `policy` in full. `PlcWritePlanner` plans from public reads only (one tag inventory, one project-tree snapshot per
-involved PLC, one export per content item), applies earlier items to an in-call working state, and
-fires guards:
+`PlcWriteDomain` uses `ConfirmsEveryCall=false` and `PlansBeforeApply=false`. All 15 operations
+prepare and execute each current item without descriptive planning or replanning. Actual apply
+returns `effects:[]`; confirmation is `none` in read-write and `policy` in full. Request, access,
+binding, current target/owner, representation, fresh hash and cleanup protections remain. TIA
+Portal decides native semantics. See [ADR-0023](adr/0023-direct-plc-apply-with-execution-evidence.md).
 
-| Guard | Severity | Fires when |
+`PlcWritePlanner`/`PlcWorkingState` serve previews: read evidence, identity overlays, `DependsOn`,
+field changes, consequences and content diffs. Their descriptive guards are preview-only:
+
+| Preview guard | Severity | Evidence described |
 | --- | --- | --- |
-| `plc_state_unverifiable` | block | Evidence relevant to the target is incomplete or unreadable (including an incomplete root inventory, which fires for every item) |
-| `plc_name_collision` | block | A new or renamed object collides with an existing or in-call object in the CPU namespace |
-| `plc_block_exists` | block | `create_block` targets an existing block |
-| `plc_ob_singleton_exists` | block | `create_block` creates an OB of a singleton event class whose number an OB already holds, or an earlier item in the call creates |
-| `plc_default_tag_table` | block | `delete_tag_table` targets the default tag table |
-| `plc_attribute_unreadable` | block | A requested external-access flag is unreadable on the current tag |
-| `plc_deletes_block` | info | `delete_block` removes the block and its content |
-| `plc_deletes_group_contents` | info | `delete_block_group` removes every block and group inside it |
-| `plc_deletes_table_contents` | info | `delete_tag_table` removes its tags and user constants |
-| `plc_address_overlap` | info | The requested logical address is already used by another tag (exact string match) |
+| `plc_state_unverifiable` | block | Incomplete inventory, target, old-value, deletion or export evidence |
+| `plc_deletes_block` | info | Removed block/content |
+| `plc_deletes_group_contents` | info | Removed blocks/groups |
+| `plc_deletes_table_contents` | info | Removed tags/constants |
+| `plc_address_overlap` | info | An already-used logical address (exact string match) |
+| `plc_ob_singleton_number_held` | info | A singleton OB number already held by an existing or in-call OB |
 
-Content writes require `expectedContentHash`. The planner compares it with a fresh export in the
-write's format: a mismatch fails the call as `state_changed` at plan time, and the worker re-checks
-the hash immediately before import, failing the item with `state_changed` if the content changed
-in between. Content over the value budget (60,000 characters by default) is omitted from `plc_read`, has no hash, and
-cannot be written. A content preview may include a bounded `contentDiff` (40 excerpt lines and
-8,192 characters per side, 32,768 characters per call).
+Actual apply collects no consequence inventory or old constant value merely to describe effects.
+Worker old-value/descendant readability gates are removed; inability to establish current selected
+target/owner uniqueness still fails the contract. Shared partial-write warnings remain.
 
-Later items may use objects created earlier in the same call; such items carry `DependsOn` and are
-re-planned just before their own mutation. `PlcWriteVerifier` re-reads every attempted item and
-marks an item whose object a later item changed again as `superseded`. `PlcWritePayloadBudget`
+The singleton-OB host/worker vetoes are removed under
+[ADR-0021](adr/0021-native-evidence-before-write-guards.md). The
+[October 8 native spike](superpowers/acceptance/reports/2026-10-08-ob-creation-spike.md) T4b used
+`ImportOptions.None`, explicit OB82 and no `AutoNumber`: creation succeeded and full PLC compilation
+explicitly rejected multiplicity. October 9 L4 and October 26 L6 were host refusals, not native
+qualification. Singleton creation uses its base number even when occupied; non-singleton free-number
+selection remains. Creation retains block-only compilation, which does not detect that multiplicity.
+Preview therefore describes an occupied number with the informational `plc_ob_singleton_number_held`
+guard, and `PlcWriteDomain.Project` adds a static whole-PLC `compile_check` warning to every completed
+singleton OB creation, because apply reads no OB inventory. Other event classes remain outside the
+exact native evidence.
+
+Native import/generation/deletion also decides linked-instance acceptance. A replacement can remove
+linkage; the Library type-version workflow remains available. Update-only targeting, patch admission,
+cleanup and already-classified fatal handling retain their contracts. The
+[raw matrix](superpowers/acceptance/reports/2026-11-28-plc-native-write-behavior.md) and
+[PR1 candidate report](superpowers/acceptance/reports/2026-11-28-plc-native-authority-candidate-verification.md)
+have their own source/scope boundaries and do not qualify direct-apply changes. Known block/type
+import-observation catches that can hide fatal loss remain a separate improvement-log follow-up.
+
+Current-item target/hash/anchor preparation refusals are non-throwing failed items in an `applied`
+batch (`success:false`, root `error:null`, MCP `isError:false`), even for the first item. The
+first failure stops the call; earlier changes remain and later items skip. Raw shape/access/initial
+binding denials stay pre-execution canonical root rejections.
+
+`PlcExecutionLedger` supplies verification identity and possible change independently of effects.
+Internal typed evidence carries actual canonical owner/target identity: existing resolution, native
+returned create identity and actual rename Name read-back, retaining before/after aliases. Mutation
+state starts `none`, becomes `possible` before the first mutating native boundary (temporary-source
+registration included) and never resets after cleanup. A genuine no-op can succeed with none.
+Missing/malformed Sent/Unknown evidence stays possible; confirmed pre-mutation/NotSent failures
+establish no dispatched mutation. Strict wire checks add no public result member or inspection RPC.
+When grounding a configured `--project` fails before a PLC write method
+(`PlcWriteExecutionMethods`, shared by worker evidence capture and the host), the host reports that
+original call as NotSent without post-operation failure: only the status read was dispatched. Other
+methods return the status read's result unchanged.
+The host requires worker capability `plc-write-execution-evidence-v1` during the handshake, so a
+worker that cannot supply this evidence is rejected before any engineering request is sent.
+
+A Siemens `EngineeringTargetInvocationException` inside a mutation item that reaches `WorkerExecution`
+becomes `engineering_rejected` with `engineeringError`; other Siemens engineering errors remain
+`worker_operation_failed` (see §6 on the worker mapping and §7a on the member). The item's failure is
+projected by the shared `WriteRun`, the audit keeps the actual statuses, and later items are
+`skipped`. Block creation is an XML import (`PlcBlockComposition.Import`), so a duplicate block is
+Portal's import error. Block-content native `Import`/`Generate` exceptions are locally translated by the
+block coordinator to `worker_operation_failed` with a typed partial outcome and no `EngineeringError`.
+Native type-content `Import`/`Generate` exceptions instead escape to shared classification. The
+unchanged `PlcTypePostconditionVerifier.BuildEvidence` first compiles the whole selected PLC and
+re-exports only after compile success; later compile errors/exceptions and re-export exceptions become
+failing evidence, and `Verify` reports `postcondition_failed`. The exporters also retain local
+`worker_operation_failed` wrapping without `EngineeringError`. Portal silently ignores an `update_tag`
+rename to a colliding name, so `TagMutationService.UpdateTag` applies the rename first, reads
+`Name` back and throws `postcondition_failed` before any other property changes.
+
+For validated calls with at least two source-format `update_block_logic`/`patch_block_logic` items,
+`PlcSharedCompilationPolicy` selects the operation IDs in `PlcWriteDomain.Validate` and the response
+reports `compilationMode:"shared-per-plc"`; otherwise it reports `"per-operation"`. Generic envelope
+gates can reject a call before that selection. Patches use the same resolved execution input for
+deferral, invocation, commit tracking and verification. The host-only `DeferBlockCompilation` flag
+skips only the source import's whole-PLC compile: hash rechecks, source generation, temporary-source
+cleanup and the independent fresh final read remain per item. A completed deferred import reports
+`compileStage:"deferred"` with a null per-item compile report.
+
+`PlcSharedCompilationTracker` records only source imports with `TargetMutationCommitted=true`,
+including an item that committed before failing. Its selector is
+`BlockAddress.Parse(blockPath).PlcName`, not a resolved PLC identity; selectors compare
+`OrdinalIgnoreCase`, with null kept separate, in first-commit order. Software/device aliases can
+therefore compile the same PLC twice. `VerifyAsync` calls the existing
+`CompileCheckAsync(blockPath:null, plcName)` once per recorded selector, then runs the unchanged
+`PlcVerificationPolicy`. Null preserves the existing unqualified scope of every project PLC;
+explicit selectors preserve software/device-name filtering. XML, type, tag and structural items
+retain their existing behavior in a mixed call.
+
+The root `sharedCompilations` is null for per-operation calls, previews and pre-apply rejections,
+and is a list after shared apply, possibly empty when nothing committed. Its reports use
+`StandalonePayloadContract.DecodeCompile` and `StandaloneCompileOutcome.IsPassed`: warnings pass,
+compiler errors fail, missing/non-passing reports without errors are unavailable. Compiler outcomes
+remain informational and do not enter `VerificationSucceeded` or execution success. An early stop
+still compiles committed selectors unless the first failed item reports `portal_lost`,
+`worker_timeout`, `worker_crashed`, `protocol_error` or `binding_conflict`; then all entries are
+`skipped`. Existing cancellation gates can leave deferred imports uncompiled, requiring an explicit
+`compile_check`; no cancellation token, rollback or replay is added to the domain.
+
+Verification (`TrustedWriteVerifier` with `PlcVerificationPolicy`, PLC write contract `3.0`) reads back content only: `contentHash` for a
+content item (one re-export, whose hash cannot be predicted because the export carries a generated
+id), `trusted` for every other completed item, and `superseded` for an item a later item changed
+again or may have changed after an attempted failure; a failed non-content item has no entry and leaves final state unverified, requiring `plc_read`. Canonical execution keys match actual owner/path. After uncertain dispatch without identity,
+selector aliases, omitted owners and short paths retain conservative eligible-owner/name/subtree
+matching. Confirmed no-mutation refusals cannot supersede earlier success regardless of category.
+
+Content writes require a valid same-format `expectedContentHash`. Full replacements retain the
+worker's fresh whole-export check immediately before import. Actual patch preparation checks a
+fresh export before anchors, then the worker checks again before mutation. A mismatch fails that
+ordered item with `state_changed`, leaving the prefix applied. Preview checks stay separate and
+its resolved content is never reused by apply. Oversized public read values can omit content/hash,
+but this delivery limit is not an editing limit: a valid hash from a complete same-format export,
+for example a larger-budget read, remains usable. No extra host export/size admission pass is added
+to replacements; execution never uses truncated content. Preview can include bounded `contentDiff`.
+
+`compile_check` remains direct, without descriptive planning or preview references. Compilation
+required within a content write retains its existing scope and outcome policy.
+
+`BlockBundleText` in Contracts owns bundle parsing and composition for both host and worker;
+worker adapters map format refusals to `validation_error` while preserving their messages.
+The XML block importer reuses the exact export checked by its immediate hash precondition for
+companion validation, avoiding a second export for that check.
+
+For a full `update_block_logic` XML-only submission, either raw XML or a one-document XML bundle,
+`PlcContentDiffSides` compares the authoritative `.xml` portions. Other formats, multi-document
+submissions and bundle-selection failures retain whole-text comparisons. This selection changes
+diff evidence only: `expectedContentHash` still protects the whole served export, including
+companions and separator bytes.
+
+PLC verification also compares resolved execution content with its existing nonempty re-export,
+after shared compilation. `PlcVerificationPolicy` collects typed `PlcReadBackEvidence` by ordinal
+operation ID, then `PlcWriteVerification.From` joins it into conditional
+`verification.operations[].readBack` after the unchanged shared verifier completes. Patches use
+the resolved full candidate and format. Failed content mutations that may have changed state can expose current observations;
+successful superseded items, previews, non-content items and unavailable/empty exports omit the
+field. This comparison adds no Siemens call or public shared verification shape; the separate
+execution-evidence envelope remains internal.
+A mismatch leaves mutation status, verification success and the full-export `actual`/`contentHash`
+unchanged.
+
+`PlcReadBackComparison` reuses `PlcContentDiffSides.SelectWithScope` and `PlcContentDiff` with
+submitted and observed orientation. Scope is `xmlDocument` for selected XML documents, excluding
+companions/separators; source, multiple-document submissions and selection fallbacks use
+`wholeText`. Exact and newline-normalized equality both concern that scope; normalization converts
+CRLF and lone CR to LF only. Side SHA-256 values are diagnostic selected-text hashes, never
+concurrency hashes. Changed-span counts include unchanged intervening lines. Differences remain
+observational and can include compilation effects without proving import success or causation.
+
+One `PlcWriteDomain`-owned `PlcContentDiffBudget` bounds preview diffs or actual read-back: 40 lines and 8,192 raw characters per side, 512 characters per line, 320 lines
+and 32,768 raw excerpt characters across the call. Actual apply spends none on descriptive
+planning/replanning. Spent allowance is not refunded. Generation
+truncation keeps flags/counts/hashes and records excerpt omission counts and `budgetExhausted`
+without failing execution or verification. Equal text may report prior exhaustion with zero
+omissions.
+
+`PlcWritePayloadBudget` separately measures canonical encoded size using effective shared limits.
+It removes preview diffs, shared compile reports and failed import outcomes before read-back
+excerpts, then whole comparisons, aggregate verification checks, effects and the existing batch
+fallback. Item budgeting checks the aggregate verification operations array, removing comparison
+diagnostics before compact checks/hashes. Excerpt removal adds only retained text to existing
+omission counts and records `readBack.omission`; whole-comparison removal records
+`verification.omission`. Presentation copies preserve the execution response. Nested omissions
+can set root delivery success false while item status, verification success and deliverable
+`actual`/`contentHash` remain unchanged. One canonical serialization still supplies text,
+structured content and the exact delivered audit document/hash.
+
+`patch_block_logic` is the fifteenth public PLC write operation, with the same registration and
+access gates; PLC reads stay contract `1.0`. The public operation name and closed request shape
+are validated and authorized before binding, reads or normalization. A patch supplies a block
+selector, expected hash, optional format (XML by default) and nonempty `edits` containing required
+`oldText`/`newText` strings. Types retain full-document writes.
+
+Preview planning and actual per-item patch preparation independently check the whole fresh
+served-export hash before resolving anchors. For XML it selects
+the authoritative `.xml` document through the shared `BlockBundleText` parser and resolves to
+XML-only content, while companions and separator bytes remain protected by the hash. Source uses
+the whole export. `PlcBlockLogicPatch` matches unique, non-overlapping original spans with CRLF/LF
+equivalence, preserves unmatched characters and lone CR, chooses replacement terminators from the
+matched span or original starting line, and rejects introduced bundle delimiter lines. Empty
+replacement text is valid. It introduces no translation, working copy, export format or worker
+method.
+
+Successful actual preparation creates one internal `update_block_logic` request with explicit
+format, full resolved content, original selector/hash and no edits. Invocation, typed decoding,
+compilation tracking, verification and resolved audit input use it; public operation names and
+`WriteRun.Items` retain the patch. Preview resolution/diffs remain separate. Allowed empty
+replacements are not revalidated as public full replacements: Portal may reject the document.
+A host preparation refusal is a NotSent/none failed item with no resolved audit input or read-back,
+stopping the call and preserving the prefix. A dispatched worker refusal with valid `none` evidence
+(for example a stale content hash) likewise enters neither supersession nor content read-back;
+only successes and possible mutations become verification items.
+
+Pure request validation retains create-then-content-update refusal and existing short/root path
+normalization. An additional alias-equivalent earlier creation discovered during preparation is
+refused at that item without a whole-batch inventory. Later items otherwise use current state and
+earlier creations without `DependsOn` replanning. The importer, separate compile evidence, hashes
+and no-replay policy retain their contracts. `PlcWritePayloadBudget`
 applies the configured value and document budgets (60,000/180,000 by default) and omits whole values.
 Worker resolution uses `PlcSoftwareLocator.FindUnique`, which considers every PLC including grouped
 devices and fails `target_ambiguous` on several matches; the shared target resolvers make
@@ -1057,21 +1499,48 @@ acceptance boundaries.
 ### Guarded write pipeline (foundation and lifecycle)
 
 `TiaMcpServer/Safety/Pipeline/` holds the single-call write pipeline that replaced the token flow.
-The six lifecycle tools, `network_write`, `plc_write` and `hmi_write` use it. Network, PLC and HMI have no server
-elicitation; lifecycle read-write confirms every actual call.
+The six lifecycle tools, `network_write`, `plc_write`, `hmi_write`, `vci_write` and `library_write` use it. Network, PLC, HMI and VCI have no server
+elicitation; lifecycle read-write confirms every actual call. A read-write `library_write` call confirms once when it includes global-library lifecycle.
 The pipeline is a consistency and safety mechanism. Client-returned acceptance and mode policy
 are recorded separately; client acceptance does not prove that a person saw the consequence.
 
 `GuardedWriteResponseBudget` shares canonical sizing, diagnostic compaction, ordered whole-value
 omission, trusted batch-status restoration and protected-core construction for PLC, Network, HMI
 and VCI writes. Typed domain adapters retain their response records, omission priorities and guard
-reserves. Network also retains its 512-character diagnostic cap, early batch pass and prepared
-recovery-value reservations. Omission metadata uses the resolved per-call limit; incomplete delivery
+reserves. Network also retains its 512-character diagnostic cap and early batch pass. Admission
+reserves every configure item's possible recovery value before binding. Omission metadata uses the
+resolved per-call limit; incomplete delivery
 can make root `success` false while execution statuses and verification truth remain unchanged.
 
 `WriteExecution.RunAsync(domain, call)` owns the order and the safety rules. An
 `IWriteDomain<TItem, TEffect, TVerification, TResponse>` supplies validation, target planning, guard
-evaluation, the mutation, verification, and the response shape. Stages, in order:
+evaluation, the mutation, verification, and the response shape. Planning runs for previews,
+prompting calls, or a domain whose `PlansBeforeApply(items)` returns true (the default).
+Library and PLC apply opt out; checks run next to current work and responses have no planned effects.
+
+`TrustedWriteVerifier<TItem>` shares the completion/supersedence algorithm for PLC, Network, HMI, VCI and Library.
+`IWriteVerificationPolicy<TItem>` supplies object keys, the read tool, read-back and
+`MayHaveChanged(item,outcome)`. Its default retains the category/result rule below; PLC uses its
+execution ledger. A successful item is `superseded` by a later attempted item's equal key or container key unless
+that later failure was a precondition refusal with no result. A non-null failed-item result keeps
+the possibility of mutation even for a normally precondition-only category such as `target_not_found`
+(the HMI R1 case). Such a failure, or a later `engineering_rejected`, can supersede an earlier item;
+the diagnostic says that final state is unverified. Otherwise,
+a policy read-back runs for succeeded or failed items that have one; successful items without one
+are `trusted`, and failed items without one have no entry. Skipped items have no entry.
+`WriteVerification` contains `{success,operations,omission}` with per-entry
+`{operationId,success,check,expected,actual,message}`; success is the conjunction of entries.
+
+`PlcVerificationPolicy` uses execution-derived object/container keys and retains content re-export
+hash read-back, excluding confirmed preparation/no-dispatch failures. `PlcWriteDomain` maps shared `contentHash` entries back to its unchanged public content
+hash members. `NetworkVerificationPolicy` has no read-back. Its configure key includes the
+case-normalized device name, interface path names/positions and ordinal raw node ID; optional type
+evidence does not change identity. Update/delete share the ordinal subnet key; a create has no
+pre-call subnet key. `HmiVerificationPolicy` also has no read-back and uses flat effect keys as
+described in §7a. `VciVerificationPolicy` has no read-back and uses one case-insensitive workspace
+key, so a later attempted item can supersede any earlier success on that workspace.
+
+Pipeline stages, in order:
 
 1. **Validate** before any worker call: at least one operation, non-blank unique `operationId`s,
    and the domain's own validation. There is no agent confirmation list.
@@ -1082,16 +1551,21 @@ evaluation, the mutation, verification, and the response shape. Stages, in order
    Input JSON cannot select that strategy. Stale revisions and continuity failures deny the call.
 3. **Lease.** Everything that follows, including the audit append, runs in `RunUnderLeaseAsync`
    under the pinned snapshot; a refused lease is `binding_conflict`.
-4. **Plan.** `PlanAsync` returns one `ItemPlan` (effect, optional `DependsOn`, checked
+4. **Plan when required.** Previews, prompting calls and domains without an apply opt-out call
+   `PlanAsync`, which returns one `ItemPlan` (effect, optional `DependsOn`, checked
    preconditions) per item, or fails the call (`target_not_found`, `target_ambiguous`, and so on).
-   A count mismatch is a programming error and throws.
+   A count mismatch is a programming error and throws. Nonprompting PLC/Library apply skips
+   descriptive planning and its guard evaluation.
 5. **Guards and confirmation.** `EvaluateGuards` is pure. A `dryRun` stops as `phase: preview`
    without mutation or elicitation and reports guards even when they would block an actual call.
    Block guards refuse without prompting. Read-write lifecycle asks once for every actual call;
    full uses policy without server elicitation. After an accepted prompt, re-plan and re-evaluate
    under the same binding lease before dispatch: the TIA UI can edit while the prompt is visible.
-6. **Mutate** sequentially. The first item that does not succeed stops the call; later items are
-   `skipped`. A dependent item is re-planned just before its own mutation.
+6. **Prepare/mutate** sequentially. PLC prepares the current item; Library keeps adjacent native
+   checks. The first item that does not succeed stops the call; later items are
+   `skipped`. A domain that declares `DependsOn` re-plans that item just before its own mutation;
+   HMI plans declare no dependencies and use their initial caller-order simulation; VCI leaves later
+   same-workspace items unplanned and declares no `DependsOn`.
 7. **Verify, compose, audit.** `VerifyAsync`, then `Compose`, then one audit record; the tool result
    carries the same canonical text that was audited. `isError` is true only for `error` and
    `blocked`; a write that ran and failed reports `success: false` under `applied`.
@@ -1112,13 +1586,16 @@ guard acknowledgement is null. See the [seven lifecycle guards](SupportedOperati
 
 #### Dependent items
 
-Every item is planned and every guard evaluated before the first mutation. An item planned with
+For a call that plans, its descriptive items/guards are resolved before mutation. An item planned with
 `DependsOn` is re-planned just before its own mutation, against state the earlier items changed.
 `DecideLate` judges re-planned guards: any `block` guard stops the item with `guard_blocked`.
 In read-write a newly discovered acknowledge-severity guard not covered by initial client
 acceptance also stops the item; full satisfies that severity by policy. Lifecycle calls are
-single-item; `plc_write` uses this mechanism for items that depend on objects created earlier in
-the call. A re-planned guard identical to one already reported for the item is reported once.
+single-item. PLC actual apply instead resolves each current item after earlier mutations; preview
+`DependsOn` remains descriptive. A re-planned guard identical to one already reported is reported once.
+HMI simulates in-call dependencies during initial planning and does not enter this re-plan path.
+VCI also stays out of this path: only the first item per workspace is planned, and dependents
+execute without their own inventory or evidence guards.
 
 #### Partial writes
 
@@ -1126,21 +1603,34 @@ There is no rollback. In a multi-item call, the failed item that was attempted c
 `partial_write_no_rollback` guard and warning (`WriteExecution.PartialWriteMessage`). An item that
 stopped the call before its own mutation (a failed re-plan or late guard) gets a separate "not
 mutated" warning that says only earlier items stay applied. A single-item call and a first-item
-failure before mutation add neither.
+failure before mutation add neither. `IWriteDomain.MayHaveMutated(item,result)` can supply explicit
+execution evidence; its null default preserves the old category/projected-outcome rule for other
+domains. PLC evidence takes precedence over that heuristic; unexpected exceptions retain the
+conservative pre-await mutation mark.
 
 #### Audit stream
 
-Every call, in every phase, appends exactly one record to `writes-yyyy-MM-dd.jsonl` (UTC date,
+Every entered guarded call, in every phase, appends exactly one record to `writes-yyyy-MM-dd.jsonl` (UTC date,
 UTF-8 without a BOM). The legacy write audit stream was retired. The record has
 `recordKind: "write"` and `recordVersion: 2`, and holds the tool, contract version, access mode,
 project path, the pinned binding, the requested operations, the phase, the response text and its
 `sha256:` hash, every fired guard, and per item the target, checked preconditions, status, failure,
-warnings, and duration. Call-level `confirmation.by` is `user`, `policy`, or `none`; outcomes include
-`confirmed`, `declined`, `cancelled`, `unsupported`, `timed_out`, `failed`, and `not_requested`.
-Accepted elicitation guard satisfaction is `user`, including when a fresh check then refuses stale
-state; full apply satisfaction is `policy`. Dry runs and blocks before confirmation record
+warnings, and duration. Call-level `confirmation.by` is `client`, `policy`, or `none`; outcomes include
+`confirmed`, `declined`, `unconfirmed`, `cancelled`, `unsupported`, `timed_out`, `failed`, and `not_requested`.
+`client` records the MCP response and does not establish that a person saw the form. Accepted
+elicitation guard satisfaction is `client`, including when a fresh check then refuses stale state;
+full apply satisfaction is `policy`. Dry runs and blocks before confirmation record
 `none/not_requested` and null guard satisfaction. Validation and binding rejections are audited
 outside the lease.
+
+The optional domain audit hook adds conditional `items[].resolvedOperation` for an attempted PLC
+patch, without changing audit version 2. `requestedOperations` retains the original public patch
+and edits. Immediately before invoking the worker, the domain captures the exact full normalized
+`update_block_logic` request selected for that attempt, including content, explicit format, selector
+and original hash. This input remains recorded for worker rejection, transport failure and
+`NotSent` dispatch evidence; it is not evidence that dispatch or application occurred. Previews,
+host preparation refusals before invocation and skipped items have no resolved member. The audit
+input is not abbreviated or budgeted by the public-response limits.
 
 An exception after the lease starts is audited as an `error` record and then rethrown unchanged.
 If live apply was interrupted, the record includes the collected batch outcomes, the failed
@@ -1153,14 +1643,19 @@ again. A failed append is reported on stderr and never hides the write result.
 
 #### Content hash
 
-`plc_read` returns `contentHash` on each succeeded `get_block_content` and `get_type_content` read:
-`xml:sha256:<hex>` or `source:sha256:<hex>` over the exact served text
-(`ContentHashes.Compute`). It is an explicit `null` on `withDependencies` reads, and a result over the
-configured value budget is omitted whole, so no hash is reported for it. `plc_write`
-compares an expected hash with a fresh read through `ContentHashes.Check` (hashing is shared with
-the worker through Contracts `ContentHashRules`): a malformed hash or a
-format that differs from the write's format is `validation_error`, content that no longer matches
-is `state_changed`, and the comparison is recorded as a `contentHash` precondition.
+`plc_read` returns `contentHash` on complete succeeded content values: `xml:sha256:<hex>` or
+`source:sha256:<hex>` over exact served text (`ContentHashes.Compute`). It is null for
+`withDependencies`; oversized values are omitted whole and supply no hash in that response. This
+delivery limit does not prohibit a write with a valid hash from a complete same-format export.
+
+Actual replacement checks the fresh worker export through Contracts `ContentHashRules`; patch
+preparation also checks its fresh export before anchors. Malformed/wrong-format hashes are
+`validation_error`; mismatches are `state_changed`. An empty fresh export is unavailable concurrency
+evidence and fails `worker_operation_failed` before import, even when its empty-text hash matches.
+Expected current-state preparation refusals
+fail that ordered item; public request validation still precedes execution. XML patch hashes protect
+the whole bundle, including companions/separators, while anchors/preview diffs address its
+authoritative XML. Submitted replacement content cannot predict the next export hash.
 
 ## 9. Diagnostics
 
@@ -1228,3 +1723,5 @@ Update this document when tool registration, operation classification, access
 modes, worker launch arguments, binding rules, or write-safety behavior changes.
 The architecture must describe the explicitly registered runtime surface, not
 only the set of decorated tool classes present in the assembly.
+
+When a change reverses or narrows a recorded decision, add an ADR that supersedes it in the same PR and update the affected sections here; do not edit the old ADR's body.

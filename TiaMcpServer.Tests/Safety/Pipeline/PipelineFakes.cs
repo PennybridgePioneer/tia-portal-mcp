@@ -57,6 +57,7 @@ public sealed class FakeWriteDomain : IWriteDomain<FakeWriteItem, FakeEffect, Fa
 
     private readonly FakeWriteBindingGate _gate;
     private readonly HashSet<string> _replanned = new(StringComparer.Ordinal);
+    private readonly Dictionary<string, JsonElement> _resolvedAttempts = new(StringComparer.Ordinal);
 
     public FakeWriteDomain(FakeWriteBindingGate gate)
     {
@@ -68,6 +69,20 @@ public sealed class FakeWriteDomain : IWriteDomain<FakeWriteItem, FakeEffect, Fa
     public string ContractVersion => "fake/1";
 
     public bool ConfirmsEveryCall { get; set; }
+
+    public bool PlanBeforeApply { get; set; } = true;
+
+    public bool PlansBeforeApply(IReadOnlyList<FakeWriteItem> items) => PlanBeforeApply;
+
+    public Func<IReadOnlyList<FakeWriteItem>, bool>? ConfirmsCallOverride { get; set; }
+
+    public Func<IReadOnlyList<FakeWriteItem>, IEnumerable<string>>? CapabilityOperationsOverride { get; set; }
+
+    public bool ConfirmsCall(IReadOnlyList<FakeWriteItem> items)
+        => ConfirmsCallOverride?.Invoke(items) ?? ConfirmsEveryCall;
+
+    public IEnumerable<string> CapabilityOperations(IReadOnlyList<FakeWriteItem> items)
+        => CapabilityOperationsOverride?.Invoke(items) ?? new[] { ToolName };
 
     public string DescribeForConfirmation(IReadOnlyList<FakeWriteItem> items, IReadOnlyList<ItemPlan<FakeEffect>> plans)
         => $"Confirm '{ToolName}': " + string.Join(", ", plans.Where(plan => plan.Effect is not null)
@@ -93,6 +108,18 @@ public sealed class FakeWriteDomain : IWriteDomain<FakeWriteItem, FakeEffect, Fa
     public bool VerificationPasses { get; set; } = true;
 
     public Action? OnMutate { get; set; }
+
+    public Func<FakeWriteItem, JsonElement?>? ResolvedOperationOnMutation { get; set; }
+
+    public Func<FakeWriteItem, WorkerCallResult>? MutationResultOverride { get; set; }
+
+    public Func<FakeWriteItem, WorkerCallResult, bool?>? MutationEvidenceOverride { get; set; }
+
+    public bool? MayHaveMutated(FakeWriteItem item, WorkerCallResult result)
+        => MutationEvidenceOverride?.Invoke(item, result);
+
+    public JsonElement? ResolvedOperationForAudit(FakeWriteItem item)
+        => _resolvedAttempts.TryGetValue(item.OperationId, out var resolved) ? resolved : null;
 
     /// <summary>The mutation of this operation throws after it was dispatched.</summary>
     public string? ThrowOnMutate { get; set; }
@@ -169,6 +196,11 @@ public sealed class FakeWriteDomain : IWriteDomain<FakeWriteItem, FakeEffect, Fa
 
     public Task<WorkerCallResult> MutateAsync(FakeWriteItem item)
     {
+        if (ResolvedOperationOnMutation?.Invoke(item) is { } resolved)
+        {
+            _resolvedAttempts[item.OperationId] = resolved.Clone();
+        }
+
         RecordCall($"mutate:{item.OperationId}");
         if (!_gate.LeaseActive)
         {
@@ -182,10 +214,15 @@ public sealed class FakeWriteDomain : IWriteDomain<FakeWriteItem, FakeEffect, Fa
             throw new InvalidOperationException($"{item.OperationId} exploded.");
         }
 
-        return Task.FromResult(item.FailWith is null
+        return Task.FromResult(MutationResultOverride?.Invoke(item) ?? (item.FailWith is null
             ? WorkerCallResult.Ok("{\"done\":true}")
-            : WorkerCallResult.Fail(item.FailWith, $"{item.OperationId} failed."));
+            : WorkerCallResult.Fail(item.FailWith, $"{item.OperationId} failed.") with { EngineeringError = FailureEngineeringError }));
     }
+
+    /// <summary>Siemens evidence the worker attached to a scripted failure; the domain's own projection ignores it.</summary>
+    public EngineeringErrorInfo? FailureEngineeringError { get; set; }
+
+    public JsonElement? FailureOutcome { get; set; }
 
     public StructuredOperationItem Project(FakeWriteItem item, WorkerCallResult result)
     {
@@ -195,7 +232,7 @@ public sealed class FakeWriteDomain : IWriteDomain<FakeWriteItem, FakeEffect, Fa
                 item.OperationId, item.Operation, OperationBatchStatus.Succeeded,
                 JsonDocument.Parse(result.Payload).RootElement.Clone(), null, null, null, Array.Empty<string>())
             : new StructuredOperationItem(
-                item.OperationId, item.Operation, OperationBatchStatus.Failed, null,
+                item.OperationId, item.Operation, OperationBatchStatus.Failed, FailureOutcome,
                 new StructuredOperationFailure(result.FailureCategory!, result.Error!), null, null, Array.Empty<string>());
     }
 

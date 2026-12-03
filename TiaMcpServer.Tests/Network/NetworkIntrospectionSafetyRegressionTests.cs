@@ -20,9 +20,9 @@ public class NetworkIntrospectionSafetyRegressionTests
             startupProjectPath: "network-roundtrip");
         var operations = ConfigureOperation("PLC_1", "node-1");
 
-        var preview = AssertCanonical(await CallWriteAsync(harness, operations));
+        var preview = CanonicalToolDocument.Read(await CallWriteAsync(harness, operations));
         var appliedResult = await CallWriteAsync(harness, operations, dryRun: false);
-        var applied = AssertCanonical(appliedResult);
+        var applied = CanonicalToolDocument.Read(appliedResult);
 
         Assert.False(appliedResult.IsError);
         Assert.Equal("applied", applied.GetProperty("phase").GetString());
@@ -30,7 +30,7 @@ public class NetworkIntrospectionSafetyRegressionTests
     }
 
     [Fact]
-    public async Task GuardedWrite_RejectsIncompleteDiscovery()
+    public async Task GuardedWrite_UsesCurrentTargetWhenDescriptivePreviewRejectsIncompleteDiscovery()
     {
         using var audit = new TempAuditDirectory();
         Directory.CreateDirectory(audit.Path);
@@ -40,19 +40,17 @@ public class NetworkIntrospectionSafetyRegressionTests
             startupProjectPath: "network-guarded-traversal-nodeEnumeration");
         var operations = ConfigureOperation("PLC_Grouped", "node-2");
 
-        var preview = AssertCanonical(await CallWriteAsync(harness, operations));
-        var rejectedResult = await CallWriteAsync(harness, operations, dryRun: false);
-        var rejected = AssertCanonical(rejectedResult);
+        var preview = CanonicalToolDocument.Read(await CallWriteAsync(harness, operations));
+        var appliedResult = await CallWriteAsync(harness, operations, dryRun: false);
+        var applied = CanonicalToolDocument.Read(appliedResult);
 
-        Assert.True(rejectedResult.IsError);
-        Assert.Equal("error", rejected.GetProperty("phase").GetString());
-        Assert.Equal(
-            WorkerFailureCategories.WorkerOperationFailed,
-            rejected.GetProperty("error").GetProperty("category").GetString());
-        Assert.Equal(JsonValueKind.Null, rejected.GetProperty("batch").ValueKind);
+        Assert.False(appliedResult.IsError);
+        Assert.True(applied.GetProperty("success").GetBoolean());
+        Assert.Equal("applied", applied.GetProperty("phase").GetString());
         Assert.Equal(WorkerFailureCategories.WorkerOperationFailed,
             preview.GetProperty("error").GetProperty("category").GetString());
-        Assert.DoesNotContain("configure_network_device", requests.Methods());
+        Assert.Single(requests.Methods(), method => method == "configure_network_device");
+        Assert.Single(requests.Methods(), method => method == "read_hardware_config");
     }
 
     private static object[] ConfigureOperation(string deviceName, string nodeId)
@@ -81,11 +79,4 @@ public class NetworkIntrospectionSafetyRegressionTests
         return harness.Client.CallToolAsync("network_write", arguments);
     }
 
-    private static JsonElement AssertCanonical(CallToolResult result)
-    {
-        var structured = Assert.IsType<JsonElement>(result.StructuredContent);
-        var text = Assert.IsType<TextContentBlock>(Assert.Single(result.Content)).Text;
-        Assert.Equal(CanonicalJson.Serialize(structured), text);
-        return structured;
-    }
 }

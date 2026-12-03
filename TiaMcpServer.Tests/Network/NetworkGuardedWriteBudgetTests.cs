@@ -1,9 +1,9 @@
 using System.Text.Json;
 using ModelContextProtocol.Protocol;
-using TiaMcpServer.Contracts.Json;
 using TiaMcpServer.Contracts.Network;
 using TiaMcpServer.Contracts.Project;
 using TiaMcpServer.Contracts.Safety;
+using TiaMcpServer.Contracts.Worker;
 using TiaMcpServer.Json;
 using TiaMcpServer.Network;
 using TiaMcpServer.OperationBatches;
@@ -20,12 +20,12 @@ namespace TiaMcpServer.Tests.Network;
 public sealed class NetworkGuardedWriteBudgetTests(ITestOutputHelper output)
 {
     [Fact]
-    public void AdmittedEscapedOperationIds_InfeasibleProtectedEnvelopeIsRejectedBeforePlanning()
+    public void ValidEscapedOperationIds_InfeasibleProtectedEnvelopeIsRejectedBeforePlanning()
     {
         var operations = Enumerable.Range(0, OperationBatchRules.MaxItems)
             .Select(index => new NetworkOperationRequest
             {
-                OperationId = new string('\u4e00', OperationBatchRules.MaxOperationIdChars - 1)
+                OperationId = new string('\u0001', OperationBatchRules.MaxOperationIdChars - 1)
                     + (char)('\u4e01' + index),
                 Operation = "delete_subnet",
                 Target = new NetworkObjectTarget { Kind = "subnet", SubnetId = "subnet-" + index },
@@ -35,25 +35,18 @@ public sealed class NetworkGuardedWriteBudgetTests(ITestOutputHelper output)
         Assert.Equal(50, operations.Select(operation => operation.OperationId).Distinct().Count());
         Assert.All(operations, operation => Assert.Equal(256, operation.OperationId.Length));
 
-        // A strict lower bound: no effect/result/evidence, omission metadata, diagnostics,
-        // guards, warnings, truncation metadata, or final checks. Only required roots,
-        // exact identities, and trusted execution/verification summaries remain.
-        var response = new NetworkGuardedWriteResponse("network_write", "1.0", "applied", false,
-            null, Array.Empty<string>(), Array.Empty<WriteGuardReport>(),
-            operations.Select(operation => new NetworkWriteEffectPresentation(operation.OperationId, null, null)).ToArray(),
+        // A compacted apply response can report each encoded ID in the batch, the verification
+        // summary and the list of operations affected by truncation.
+        var response = new NetworkGuardedWriteResponse("network_write", NetworkWriteContractVersion.Current, "applied", false,
+            null, [], [], [],
             StructuredOperationBatch.FromItems(operations.Select(operation => new StructuredOperationItem(
                 operation.OperationId, operation.Operation, "succeeded", null, null, null, null,
-                Array.Empty<string>())).ToArray()),
-            new NetworkWriteVerification(true, operations.Select(operation => new NetworkOperationVerification(
-                operation.OperationId, operation.Operation, "passed", null, null)).ToArray(),
-                Array.Empty<NetworkFinalCheck>(), null));
+                [])).ToArray(), new(true, 180000, 180000, 50, 0, operations.Select(operation => operation.OperationId).ToArray())),
+            new WriteVerification(true, operations.Select(operation => new WriteOperationVerification(
+                operation.OperationId, true, "trusted", null, null, null)).ToArray(), null));
         var canonical = CanonicalJson.Serialize(response);
 
         Assert.True(canonical.Length > 180000);
-        // Preserve the original pre-field-addition witness exactly, including its measured size.
-        var originalShape = CanonicalJson.ToElement(response).EnumerateObject()
-            .Where(property => property.Name != "omission").ToDictionary(p => p.Name, p => p.Value);
-        Assert.Equal(245287, CanonicalJson.Serialize(originalShape).Length);
         using var client = new OpennessWorkerClient(new ProjectSessionBinding(null));
         var domainValidation = new NetworkWriteDomain(client).Validate(operations, McpAccessMode.ReadWrite);
         Assert.False(domainValidation.IsValid);
@@ -62,15 +55,26 @@ public sealed class NetworkGuardedWriteBudgetTests(ITestOutputHelper output)
     }
 
     [Theory]
-    [InlineData(false)]
-    [InlineData(true)]
-    public void FeasibleFiftyIdentities_AreAdmitted(bool unicode)
+    [InlineData("ASCII 256")]
+    [InlineData("normal Unicode")]
+    [InlineData("CJK 256")]
+    public void FeasibleFiftyIdentities_AreAdmitted(string identityKind)
     {
         using var client = new OpennessWorkerClient(new ProjectSessionBinding(null));
         var operations = Enumerable.Range(0, 50).Select(i => NetworkGuardedWriteFixture.Delete(
-            unicode ? "操作-" + i : new string('a', 253) + i.ToString("D3"))).ToArray();
+            identityKind switch
+            {
+                "normal Unicode" => "操作-" + i,
+                "CJK 256" => new string('\u4e00', 255) + (char)('\u4e01' + i),
+                _ => new string('a', 253) + i.ToString("D3"),
+            })).ToArray();
+        Assert.Equal(50, operations.Select(operation => operation.OperationId).Distinct().Count());
+        if (identityKind != "normal Unicode")
+            Assert.All(operations, operation => Assert.Equal(256, operation.OperationId.Length));
         Assert.True(new NetworkWriteDomain(client).Validate(operations, McpAccessMode.ReadWrite).IsValid);
-        output.WriteLine($"Protected core ({(unicode ? "normal Unicode" : "ASCII 256")}, 50 items): {NetworkWritePayloadBudget.MeasureProtectedCore(operations)}");
+        var protectedCoreChars = NetworkWritePayloadBudget.MeasureProtectedCore(operations);
+        Assert.True(protectedCoreChars <= StructuredOperationBatchPayloadBudget.MaxDocumentChars);
+        output.WriteLine($"Protected core ({identityKind}, 50 items): {protectedCoreChars}");
     }
 
     [Theory]
@@ -83,9 +87,11 @@ public sealed class NetworkGuardedWriteBudgetTests(ITestOutputHelper output)
         using var requests = new FakeWorkerRequestLog(audit.Path);
         var operations = Enumerable.Range(0, 50).Select(i => new NetworkOperationRequest
         {
-            OperationId = new string('\u4e00', 255) + (char)('\u4e01' + i), Operation = "delete_subnet",
+            OperationId = new string('\u0001', 255) + (char)('\u4e01' + i), Operation = "delete_subnet",
             Target = new() { Kind = "subnet", SubnetId = "subnet-" + i }
         }).ToArray();
+        Assert.Equal(50, operations.Select(operation => operation.OperationId).Distinct().Count());
+        Assert.All(operations, operation => Assert.Equal(256, operation.OperationId.Length));
         CallToolResult reply;
         if (registered)
         {
@@ -95,14 +101,14 @@ public sealed class NetworkGuardedWriteBudgetTests(ITestOutputHelper output)
         else
         {
             var binding = new ProjectSessionBinding(null);
-            using var client = new OpennessWorkerClient(binding, logger: null, workerExecutablePath: FakeWorkerLocator.Locate());
+            using var client = FakeWorkerClients.Create(binding: binding);
             var before = CanonicalJson.Serialize(binding.CaptureSnapshot());
             reply = await NetworkGuardedWriteFixture.CreateRunner(client, audit.Path).RunAsync(new NetworkWriteDomain(client),
                 new WriteCall<NetworkOperationRequest>(operations, false));
             Assert.Equal(before, CanonicalJson.Serialize(binding.CaptureSnapshot()));
         }
         Assert.Empty(requests.Methods());
-        var root = NetworkGuardedWriteMcpTests.Document(reply);
+        var root = CanonicalToolDocument.Read(reply);
         Assert.True(reply.IsError);
         Assert.Equal("validation_error", root.GetProperty("error").GetProperty("category").GetString());
         Assert.DoesNotContain(operations[0].OperationId, root.GetRawText());
@@ -120,9 +126,9 @@ public sealed class NetworkGuardedWriteBudgetTests(ITestOutputHelper output)
         var overhead = NetworkWritePayloadBudget.MeasureProtectedCore(emptyIds);
         var encodedIds = operations.Select(o => CanonicalJson.Serialize(o.OperationId).Length - 2).ToArray();
         var reserve = NetworkWritePayloadBudget.MeasureProtectedCore(operations);
-        Assert.Equal(overhead + 6 * encodedIds.Sum() + encodedIds.Max(), reserve);
+        Assert.Equal(overhead + 3 * encodedIds.Sum() + encodedIds.Max(), reserve);
         Assert.True(reserve <= 180000);
-        output.WriteLine($"Reserve proof: fixed model overhead={overhead}; six ID copies plus longest partial-guard ID={reserve - overhead}; total={reserve}.");
+        output.WriteLine($"Reserve proof: fixed model overhead={overhead}; three ID copies plus longest partial-guard ID={reserve - overhead}; total={reserve}.");
 
         var seed = Report(new string('x', 70000));
         var report = seed with
@@ -133,7 +139,7 @@ public sealed class NetworkGuardedWriteBudgetTests(ITestOutputHelper output)
             Batch = StructuredOperationBatch.FromItems(operations.Select(o => seed.Batch!.Operations[0] with { OperationId = o.OperationId,
                 Operation = o.Operation, Result = CanonicalJson.ToElement(new { value = new string('r', 59000) }),
                 Failure = new("worker_operation_failed", new string('f', 70000)), Warnings = new[] { new string('w', 70000) } }).ToArray()),
-            Verification = seed.Verification! with { Operations = operations.Select(o => seed.Verification.Operations[0] with { OperationId = o.OperationId, Operation = o.Operation }).ToArray() }
+            Verification = seed.Verification! with { Operations = operations.Select(o => seed.Verification.Operations[0] with { OperationId = o.OperationId }).ToArray() }
         };
         var bounded = Compose(report);
         var canonical = CanonicalJson.Serialize(bounded);
@@ -141,7 +147,9 @@ public sealed class NetworkGuardedWriteBudgetTests(ITestOutputHelper output)
         Assert.False(bounded.Success);
         Assert.Equal(operations.Select(o => o.OperationId), bounded.Effects.Select(e => e.OperationId));
         Assert.Equal(operations.Select(o => o.OperationId), bounded.Batch!.Operations.Select(i => i.OperationId));
-        Assert.Equal(operations.Select(o => o.OperationId), bounded.Verification!.Operations.Select(i => i.OperationId));
+        Assert.True(bounded.Verification!.Success);
+        Assert.Empty(bounded.Verification.Operations);
+        Assert.NotNull(bounded.Verification.Omission);
         Assert.All(bounded.Batch.Operations.Where(i => i.Result is not null), i => Assert.True(CanonicalJson.Serialize(i.Result).Length <= 60000));
         Assert.Equal(canonical.Length, bounded.Batch.Truncation!.PresentedChars);
         Assert.Equal(canonical, CanonicalJson.Serialize(Compose(report)));
@@ -150,38 +158,37 @@ public sealed class NetworkGuardedWriteBudgetTests(ITestOutputHelper output)
     [Theory]
     [InlineData("worker_crashed")]
     [InlineData("invalid_payload")]
-    public async Task CrashOrInvalidPayload_RemainsUnverified(string kind)
+    public async Task CrashOrInvalidPayload_HasNoVerificationEntry(string kind)
     {
         using var audit = new TempAuditDirectory();
         using var fixture = await NetworkGuardedWriteFixture.CreateAsync(audit, "network-guarded");
-        var domain = new NetworkWriteDomain(fixture.Client);
+        var operation = NetworkGuardedWriteFixture.Delete();
         var marker = "REJECTED_PAYLOAD_MARKER";
         var result = kind == "invalid_payload" ? WorkerCallResult.Ok("{\"unexpected\":\"" + marker + "\"}")
             : WorkerCallResult.Fail("worker_crashed", "Worker exited after dispatch; outcome unknown.");
-        var projected = domain.Project(NetworkGuardedWriteFixture.Delete(), result);
+        var projected = NetworkPayloadContract.Project(operation, result);
         Assert.Equal("failed", projected.Status);
         Assert.Null(projected.Result);
         Assert.Equal(kind == "invalid_payload" ? "protocol_error" : "worker_crashed", projected.Failure!.Category);
-        var verification = await new NetworkWriteVerifier(fixture.Client).VerifyAsync(StructuredOperationBatch.FromItems(new[] { projected }), new Dictionary<string, NetworkMutationVerificationInfo>());
-        Assert.False(verification.Success);
-        Assert.Equal("unverified", Assert.Single(verification.Operations).Status);
-        Assert.Contains(verification.FinalChecks, c => c.Status == "unverified");
+        var verification = await new TrustedWriteVerifier<NetworkOperationRequest>(new[] { operation },
+            new NetworkVerificationPolicy(new NetworkExecutionLedger())).VerifyAsync(StructuredOperationBatch.FromItems(new[] { projected }));
+        Assert.True(verification.Success);
+        Assert.Empty(verification.Operations);
         Assert.DoesNotContain(marker, CanonicalJson.Serialize(projected));
     }
 
     [Fact]
-    public async Task PostReadFailure_RemainsUnverifiedAndDoesNotReplay()
+    public async Task PostReadFailure_IsNotReadAndDoesNotReplay()
     {
         using var audit = new TempAuditDirectory();
         Directory.CreateDirectory(audit.Path);
         using var requests = new FakeWorkerRequestLog(audit.Path);
         using var fixture = await NetworkGuardedWriteFixture.CreateAsync(audit, "network-guarded-postread-failure");
         var response = await fixture.RunAsync(false, NetworkGuardedWriteFixture.Delete());
-        Assert.False(response.Success);
+        Assert.True(response.Success);
         Assert.Equal("applied", response.Phase);
         Assert.Null(response.Error);
-        Assert.False(response.Verification!.Success);
-        Assert.Contains(response.Verification.FinalChecks, c => c.Status == "unverified");
+        Assert.Equal("trusted", Assert.Single(response.Verification!.Operations).Check);
         Assert.Equal(1, requests.Methods().Count(m => m == "delete_subnet"));
         Assert.Single(NetworkGuardedWriteMcpTests.AuditLines(audit.Path));
     }
@@ -196,20 +203,16 @@ public sealed class NetworkGuardedWriteBudgetTests(ITestOutputHelper output)
         Assert.False(bounded.Success);
         Assert.Null(bounded.Effects[0].Effect);
         Assert.NotNull(bounded.Effects[0].Omission);
-        Assert.Null(bounded.Verification!.Operations[0].Evidence);
-        Assert.NotNull(bounded.Verification.Operations[0].Omission);
-        Assert.Empty(bounded.Verification.FinalChecks);
-        Assert.NotNull(bounded.Verification.Omission);
-        Assert.True(bounded.Verification.Success);
-        Assert.Equal("passed", bounded.Verification.Operations[0].Status);
+        Assert.True(bounded.Verification!.Success);
+        Assert.Equal("trusted", Assert.Single(bounded.Verification.Operations).Check);
         Assert.Equal(before, CanonicalJson.Serialize(input));
     }
 
     [Fact]
-    public void FailedPartialResult_OmissionRetainsFailure()
+    public void OversizedUnprotectedResult_OmissionRetainsFailure()
     {
         var input = Report(new string('x', 70000));
-        var failed = input.Batch!.Operations[0] with { Status = "failed",
+        var failed = input.Batch!.Operations[0] with { Operation = "delete_subnet", Status = "failed",
             Failure = new("worker_operation_failed", "Requested IO setting was skipped.") };
         var skipped = failed with { OperationId = "later", Status = "skipped", Result = null,
             Failure = null, SkipReason = "earlierOperationFailed" };
@@ -254,8 +257,7 @@ public sealed class NetworkGuardedWriteBudgetTests(ITestOutputHelper output)
     {
         var response = Compose(Report("small")) with
         {
-            Verification = new(true, [], Enumerable.Range(0, 12).Select(i => NetworkFinalCheck.Write("check" + i)
-                with { Message = new string('x', 300) }).ToArray(), null),
+            Verification = new(true, Enumerable.Range(0, 12).Select(i => new WriteOperationVerification("check" + i, true, "trusted", null, null, new string('x', 300))).ToArray(), null),
         };
         var original = CanonicalJson.Serialize(response);
 
@@ -285,76 +287,118 @@ public sealed class NetworkGuardedWriteBudgetTests(ITestOutputHelper output)
     }
 
     [Fact]
-    public void EqualSizedEvidenceYieldsInRequestOrderBeforeEffects()
+    public void Admission_ReservesOnlyTheActualApplyShape()
     {
-        var evidence = new NetworkMutationVerificationInfo
-        { Status = "passed", Identity = new() { DeviceName = new string('x', 1_500) }, Checks = [] };
-        var response = Compose(Report("small")) with
-        {
-            Batch = null,
-            Verification = new(true,
-                [new("first", "configure_network_device", "passed", evidence, null),
-                 new("later", "configure_network_device", "passed", evidence, null)], [], null),
-        };
-        var original = CanonicalJson.Serialize(response);
-        var limit = original.Length - 1;
+        NetworkOperationRequest[] operations =
+            [NetworkGuardedWriteFixture.Configure("one", "10.0.0.5"), NetworkGuardedWriteFixture.Delete("two")];
+        var applyCore = NetworkWritePayloadBudget.MeasureProtectedCore(operations);
 
-        var bounded = NetworkWritePayloadBudget.Apply(response, maxDocumentChars: limit);
-
-        Assert.Equal(new[] { "first", "later" }, bounded.Verification!.Operations.Select(o => o.OperationId));
-        Assert.Null(bounded.Verification.Operations[0].Evidence);
-        Assert.Equal("responseExceededDocumentCharLimit", bounded.Verification.Operations[0].Omission!.Reason);
-        Assert.NotNull(bounded.Verification.Operations[1].Evidence);
-        Assert.NotNull(Assert.Single(bounded.Effects).Effect);
-        Assert.True(bounded.Verification.Success);
-        Assert.False(bounded.Success);
-        Assert.Equal(original, CanonicalJson.Serialize(response));
-        Assert.InRange(CanonicalJson.Serialize(bounded).Length, 0, limit);
+        // Preview guard and effect space is checked after binding, before the hardware snapshot read.
+        Assert.Equal(applyCore, NetworkWritePayloadBudget.MeasureAdmissionCore(operations, applyCore));
+        Assert.Equal(NetworkWritePayloadBudget.MeasurePreparedCore(operations, []),
+            NetworkWritePayloadBudget.MeasurePreviewCore(operations));
+        Assert.True(NetworkWritePayloadBudget.MeasurePreviewCore(operations) > applyCore);
     }
 
-    [Theory]
-    [InlineData(false)]
-    [InlineData(true)]
-    public async Task KnownOversizedSetting_RefusesBeforeMutation_WithCanonicalAudit(bool registered)
+    [Fact]
+    public void Admission_AcceptsAnApplyWhosePreviewCannotFit()
+    {
+        var operations = EscapedDeletes();
+
+        Assert.InRange(NetworkWritePayloadBudget.MeasureProtectedCore(operations), 1, 180000);
+        Assert.True(NetworkWritePayloadBudget.MeasurePreviewCore(operations) > 180000);
+        Assert.True(new NetworkWriteDomain(FakeWorkerClients.Create()).Validate(operations, McpAccessMode.ReadWrite).IsValid);
+    }
+
+    [Fact]
+    public async Task Preview_UnfitProtectedShape_IsRefusedAfterBindingBeforeSnapshotRead()
     {
         using var audit = new TempAuditDirectory();
         Directory.CreateDirectory(audit.Path);
         using var requests = new FakeWorkerRequestLog(audit.Path);
+        using var fixture = await NetworkGuardedWriteFixture.CreateAsync(audit, "network-guarded");
+
+        var reply = await fixture.Runner.RunAsync(new NetworkWriteDomain(fixture.Client),
+            new WriteCall<NetworkOperationRequest>(EscapedDeletes(), true));
+
+        var document = CanonicalToolDocument.Read(reply);
+        Assert.True(reply.IsError);
+        Assert.Equal("error", document.GetProperty("phase").GetString());
+        Assert.Equal("validation_error", document.GetProperty("error").GetProperty("category").GetString());
+        Assert.DoesNotContain("read_hardware_config", requests.Methods());
+        Assert.DoesNotContain(requests.Methods(), NetworkOperationCatalog.WriteOperationNames.Contains);
+        AssertQualifiedAudit(reply, audit);
+    }
+
+    // 60 escaped characters per ID: the apply shape fits the 180,000-character document, the preview does not.
+    private static NetworkOperationRequest[] EscapedDeletes()
+        => Enumerable.Range(0, 50).Select(i => NetworkGuardedWriteFixture.Delete(
+            new string('\u0001', 60) + new string('a', 193) + i.ToString("D3"))).ToArray();
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Apply_UnfitConfigureOutcome_IsRefusedBeforeAnyDispatch(bool documentBound)
+    {
+        using var audit = new TempAuditDirectory();
+        Directory.CreateDirectory(audit.Path);
+        using var requests = new FakeWorkerRequestLog(audit.Path);
+        var prefix = NetworkGuardedWriteFixture.Configure("prefix", "10.0.0.5");
         var operation = NetworkGuardedWriteFixture.Configure("large");
-        operation.Changes = new() { PnDeviceName = new string('x', 61000) };
+        NetworkOperationRequest[] suffix = documentBound
+            ? Enumerable.Range(0, 48).Select(i => NetworkGuardedWriteFixture.Delete(new string('\u0001', 148) + i)).ToArray()
+            : [NetworkGuardedWriteFixture.Delete("suffix")];
+        NetworkOperationRequest[] operations = [prefix, operation, .. suffix];
+        var protectedCore = NetworkWritePayloadBudget.MeasureProtectedCore(operations);
+        var itemLimit = StructuredOperationBatchPayloadBudget.MaxItemChars;
+        var documentLimit = StructuredOperationBatchPayloadBudget.MaxDocumentChars;
+        var available = documentBound ? documentLimit - protectedCore + "null".Length : itemLimit;
+        Assert.InRange(available, 1_000, itemLimit);
+        if (documentBound) Assert.True(available < itemLimit);
+        else Assert.True(available + protectedCore <= documentLimit);
+        var emptyResult = CanonicalJson.Serialize(new ConfigureNetworkDeviceResultInfo
+        {
+            DeviceName = operation.Target!.DeviceName!,
+            AppliedSettings = new() { ["PnDeviceName"] = "" },
+        }).Length;
+        const string quoted = "\"漢";
+        var encodedContribution = CanonicalJson.Serialize(quoted).Length - 2;
+        var valueChars = available - emptyResult;
+        var value = string.Concat(Enumerable.Repeat(quoted, valueChars / encodedContribution))
+            + new string('x', valueChars % encodedContribution);
+        operation.Changes = new() { PnDeviceName = value };
+        Assert.True(NetworkWritePayloadBudget.CanAdmitConfigureOutcome(operation, protectedCore));
+        operation.Changes = new() { PnDeviceName = value + "x" };
+        Assert.False(NetworkWritePayloadBudget.CanAdmitConfigureOutcome(operation, protectedCore));
+
         CallToolResult reply;
-        if (registered)
+        if (documentBound)
         {
             await using var harness = await McpProtocolTestHarness.StartProductionSurfaceAsync(McpAccessMode.ReadWrite,
                 audit.Path, "network-guarded");
-            reply = await harness.Client.CallToolAsync("network_write", new Dictionary<string, object?> { ["operations"] = new[] { operation } });
+            reply = await harness.Client.CallToolAsync("network_write", new Dictionary<string, object?> { ["operations"] = operations });
         }
         else
         {
             using var fixture = await NetworkGuardedWriteFixture.CreateAsync(audit, "network-guarded");
             reply = await fixture.Runner.RunAsync(new NetworkWriteDomain(fixture.Client),
-                new WriteCall<NetworkOperationRequest>(new[] { operation }, false));
+                new WriteCall<NetworkOperationRequest>(operations, false));
         }
-        var root = NetworkGuardedWriteMcpTests.Document(reply);
-        var canonical = Assert.Single(reply.Content.OfType<TextContentBlock>()).Text;
-        Assert.False(root.GetProperty("success").GetBoolean());
-        Assert.Equal("error", root.GetProperty("phase").GetString());
-        Assert.True(reply.IsError == true);
-        Assert.Equal("validation_error", root.GetProperty("error").GetProperty("category").GetString());
-        Assert.True(canonical.Length <= 180000);
-        Assert.Equal(JsonValueKind.Null, root.GetProperty("verification").ValueKind);
-
-        var record = CanonicalJson.Deserialize<WriteAuditRecord>(Assert.Single(NetworkGuardedWriteMcpTests.AuditLines(audit.Path)));
-        Assert.Equal(canonical, record.ResponseText);
-        Assert.Equal("sha256:" + ContentHashRules.Sha256Hex(canonical), record.ResponseHash);
-        Assert.Equal("skipped", Assert.Single(record.Items).Status);
-        Assert.DoesNotContain("configure_network_device", requests.Methods());
+        // The unfit recovery reserve is predictable from the request, so admission refuses the
+        // whole call before binding: the valid prefix item must not run first.
+        var response = CanonicalJson.Deserialize<NetworkGuardedWriteResponse>(CanonicalToolDocument.Read(reply).GetRawText());
+        Assert.False(response.Success);
+        Assert.Equal("error", response.Phase);
+        Assert.True(reply.IsError);
+        Assert.Equal("validation_error", response.Error!.Category);
+        Assert.DoesNotContain(requests.Methods(), NetworkOperationCatalog.WriteOperationNames.Contains);
+        Assert.DoesNotContain("read_hardware_config", requests.Methods());
     }
 
     [Theory]
     [InlineData("network-qualified-budget-long", 50)]
     [InlineData("network-qualified-budget-item", 1)]
-    public async Task LongPreparedOwnerPaths_RefuseBeforeFirstMutation(string scenario, int count)
+    public async Task Preview_LongOwnerPaths_CannotFitDescriptiveEffects(string scenario, int count)
     {
         using var audit = new TempAuditDirectory();
         Directory.CreateDirectory(audit.Path);
@@ -367,9 +411,9 @@ public sealed class NetworkGuardedWriteBudgetTests(ITestOutputHelper output)
         Assert.All(operations, item => Assert.Equal(256, item.OperationId.Length));
         Assert.True(new NetworkWriteDomain(fixture.Client).Validate(operations, McpAccessMode.ReadWrite).IsValid);
         var reply = await fixture.Runner.RunAsync(new NetworkWriteDomain(fixture.Client),
-            new WriteCall<NetworkOperationRequest>(operations, false));
+            new WriteCall<NetworkOperationRequest>(operations, true));
         Assert.DoesNotContain("configure_network_device", requests.Methods());
-        var document = NetworkGuardedWriteMcpTests.Document(reply);
+        var document = CanonicalToolDocument.Read(reply);
         Assert.True(reply.IsError);
         Assert.Equal("error", document.GetProperty("phase").GetString());
         Assert.Equal("validation_error", document.GetProperty("error").GetProperty("category").GetString());
@@ -377,27 +421,78 @@ public sealed class NetworkGuardedWriteBudgetTests(ITestOutputHelper output)
     }
 
     [Fact]
-    public async Task QualifiedRecoveryCore_IsNeverFlattenedOrOmitted()
+    public async Task LongCjkOwnerPath_IsAdmittedWithExactRecoveryIdentity()
     {
         using var audit = new TempAuditDirectory();
-        const string scenario = "network-qualified-budget-escaped";
+        Directory.CreateDirectory(audit.Path);
+        using var requests = new FakeWorkerRequestLog(audit.Path);
+        const string scenario = "network-qualified-budget-item-cjk";
         using var fixture = await NetworkGuardedWriteFixture.CreateAsync(audit, scenario);
-        var operation = await QualifiedConfigure(fixture, scenario, "one");
-        var response = await fixture.RunAsync(false, operation);
-        var identity = CanonicalJson.Serialize(response.Verification!.Operations[0].Evidence!.Identity);
-        var originalPath = CanonicalJson.Serialize(response.Effects[0].Effect!.Target.InterfacePath);
-        // Huge worker diagnostic text is removable; the entire exact identity/check core is not.
-        response.Verification.Operations[0].Evidence!.Message = new string('x', 70000);
-        response.Verification.Operations[0].Evidence!.Checks[0].Message = new string('x', 70000);
-        var bounded = NetworkWritePayloadBudget.Apply(response);
-        Assert.NotNull(bounded.Verification!.Operations[0].Evidence);
-        Assert.Equal(identity, CanonicalJson.Serialize(bounded.Verification.Operations[0].Evidence!.Identity));
-        Assert.Equal(originalPath, CanonicalJson.Serialize(bounded.Effects[0].Effect!.Target.InterfacePath));
-        Assert.Equal("192.168.12.7", bounded.Verification.Operations[0].Evidence!.Checks[0].Expected);
-        Assert.Equal("192.168.12.7", bounded.Verification.Operations[0].Evidence!.Checks[0].Observed);
-        Assert.Contains(bounded.Verification.FinalChecks, c => c.Kind == "node" && CanonicalJson.Serialize(c.Subject!.InterfacePath) == CanonicalJson.Serialize(bounded.Verification.Operations[0].Evidence!.Identity.InterfacePath));
-        Assert.InRange(CanonicalJson.Serialize(bounded).Length, 0, 180000);
-        Assert.InRange(CanonicalJson.Serialize(bounded.Verification.Operations[0].Evidence).Length, 0, 60000);
+        var operation = await QualifiedConfigure(fixture, scenario, new string('a', 253) + "000");
+        var ownerName = new string('\u4e00', 12000);
+        Assert.Equal(ownerName, operation.Target!.InterfacePath![0].Name);
+
+        var reply = await fixture.Runner.RunAsync(new NetworkWriteDomain(fixture.Client),
+            new WriteCall<NetworkOperationRequest>([operation], false));
+
+        var response = CanonicalJson.Deserialize<NetworkGuardedWriteResponse>(CanonicalToolDocument.Read(reply).GetRawText());
+        Assert.False(reply.IsError == true);
+        Assert.True(response.Success);
+        Assert.Equal(1, requests.Methods().Count(method => method == "configure_network_device"));
+        Assert.Empty(response.Effects);
+        Assert.Equal("succeeded", Assert.Single(response.Batch!.Operations).Status);
+        AssertQualifiedAudit(reply, audit);
+    }
+
+    [Fact]
+    public void Apply_PartialConfigureOutcome_SurvivesDeliveryPressure()
+    {
+        var operation = NetworkGuardedWriteFixture.Configure("configure", "10.0.0.5", connect: true);
+        var pnName = string.Concat(Enumerable.Repeat("\"漢", 18_000));
+        operation.Changes = new()
+        {
+            IpAddress = "10.0.0.5", SubnetMask = "255.255.255.0", PnDeviceName = pnName, Subnet = new() { SubnetId = "subnet-1" },
+        };
+        var subset = new ConfigureNetworkDeviceResultInfo
+        {
+            DeviceName = operation.Target!.DeviceName!,
+            AppliedSettings = new() { ["Address"] = "10.0.0.5", ["SubnetMask"] = "255.255.255.0", ["PnDeviceName"] = pnName },
+            Messages = [new string('D', 5_000)],
+        };
+        var diagnostic = new EngineeringErrorInfo
+        {
+            Type = "EngineeringTargetInvocationException",
+            Message = new string('\u0001', EngineeringErrorInfo.MaxMessageChars),
+        };
+        var workerFailure = WorkerCallResult.Fail("engineering_rejected", "Subnet connection rejected.") with
+        {
+            ConfigureNetworkDeviceOutcome = subset,
+        };
+        var failed = NetworkPayloadContract.Project(operation, workerFailure);
+        failed = failed with { Failure = failed.Failure! with { EngineeringError = diagnostic } };
+        var prefix = Report(new string('p', 38_000)).Batch!.Operations[0];
+        var response = new NetworkGuardedWriteResponse("network_write", NetworkWriteContractVersion.Current,
+            "applied", false, null, [], [], [], StructuredOperationBatch.FromItems([prefix, failed]),
+            new(true, [new(prefix.OperationId, true, "trusted", null, null, "completed")], null));
+        const int itemLimit = 60_000;
+        const int documentLimit = 90_000;
+        var bounded = NetworkWritePayloadBudget.Apply(response, itemLimit, documentLimit);
+        Assert.True(bounded.Verification!.Success);
+        Assert.Equal("succeeded", bounded.Batch!.Operations[0].Status);
+        Assert.Null(bounded.Batch.Operations[0].Result);
+        Assert.NotNull(bounded.Batch.Operations[0].Omission);
+        var recovery = bounded.Batch.Operations[1];
+        Assert.Equal("failed", recovery.Status);
+        Assert.Equal("engineering_rejected", recovery.Failure!.Category);
+        Assert.Null(recovery.Failure.EngineeringError);
+        Assert.Null(recovery.Omission);
+        var result = CanonicalJson.Deserialize<ConfigureNetworkDeviceResultInfo>(recovery.Result!.Value.GetRawText());
+        Assert.Equal(subset.DeviceName, result.DeviceName);
+        Assert.Equal(subset.AppliedSettings.OrderBy(pair => pair.Key), result.AppliedSettings.OrderBy(pair => pair.Key));
+        Assert.Empty(result.Messages);
+        Assert.Equal("diagnosticDetailsOmitted", bounded.Omission!.Reason);
+        Assert.InRange(recovery.Result.Value.GetRawText().Length, 0, itemLimit);
+        Assert.InRange(CanonicalJson.Serialize(bounded).Length, 0, documentLimit);
     }
 
     [Fact]
@@ -405,14 +500,13 @@ public sealed class NetworkGuardedWriteBudgetTests(ITestOutputHelper output)
     {
         using var audit = new TempAuditDirectory();
         using var fixture = await NetworkGuardedWriteFixture.CreateAsync(audit, "network-qualified-delete");
-        var response = await fixture.RunAsync(false, NetworkGuardedWriteFixture.Delete());
+        var response = await fixture.RunAsync(true, NetworkGuardedWriteFixture.Delete());
         Assert.True(response.Success);
         var nodes = response.Effects[0].Effect!.AffectedNodes;
         Assert.Equal(2, nodes.Count);
         Assert.All(nodes, n => Assert.Equal("E1", n.NodeId));
         Assert.NotEqual(NetworkInterfacePathEncoding.Encode(nodes[0].InterfacePath!), NetworkInterfacePathEncoding.Encode(nodes[1].InterfacePath!));
-        Assert.All(nodes, n => Assert.Contains(response.Verification!.FinalChecks,
-            c => c.Field == "removedSubnet" && c.Subject!.SubnetId == "subnet-1" && CanonicalJson.Serialize(c.Subject.InterfacePath) == CanonicalJson.Serialize(n.InterfacePath)));
+        Assert.Null(response.Verification);
     }
 
     [Fact]
@@ -424,13 +518,11 @@ public sealed class NetworkGuardedWriteBudgetTests(ITestOutputHelper output)
         var operation = await QualifiedConfigure(fixture, scenario, "one");
         operation.Target!.InterfaceName = "PROFINET interface_1";
         var reply = await fixture.Runner.RunAsync(new NetworkWriteDomain(fixture.Client),
-            new WriteCall<NetworkOperationRequest>(new[] { operation }, false));
-        var response = CanonicalJson.Deserialize<NetworkGuardedWriteResponse>(NetworkGuardedWriteMcpTests.Document(reply).GetRawText());
+            new WriteCall<NetworkOperationRequest>(new[] { operation }, true));
+        var response = CanonicalJson.Deserialize<NetworkGuardedWriteResponse>(CanonicalToolDocument.Read(reply).GetRawText());
         Assert.True(response.Success);
         var path = response.Effects[0].Effect!.Target.InterfacePath!;
         Assert.Equal(operation.Target.InterfacePath![0].Name, path[0].Name);
-        Assert.Equal(CanonicalJson.Serialize(path), CanonicalJson.Serialize(response.Verification!.Operations[0].Evidence!.Identity.InterfacePath));
-        Assert.Equal("PROFINET interface_1", response.Verification.Operations[0].Evidence!.Identity.InterfaceName);
         AssertQualifiedAudit(reply, audit);
     }
 
@@ -438,23 +530,20 @@ public sealed class NetworkGuardedWriteBudgetTests(ITestOutputHelper output)
     public async Task LatePartialFailure_PreservesExactRecoveryCore()
     {
         using var audit = new TempAuditDirectory();
-        const string scenario = "network-qualified-budget-late-growth";
-        Directory.CreateDirectory(audit.Path);
         using var requests = new FakeWorkerRequestLog(audit.Path);
-        using var fixture = await NetworkGuardedWriteFixture.CreateAsync(audit, scenario);
-        var operation = await QualifiedConfigure(fixture, scenario, "first");
+        using var fixture = await NetworkGuardedWriteFixture.CreateAsync(audit, "network-guarded-rejected-setting");
+        var operation = NetworkGuardedWriteFixture.Configure("first", "10.0.0.5");
+        operation.Changes = new() { IpAddress = "10.0.0.5", Subnet = new() { SubnetId = "590-3" } };
         var reply = await fixture.Runner.RunAsync(new NetworkWriteDomain(fixture.Client),
-            new WriteCall<NetworkOperationRequest>(new[] { operation, NetworkGuardedWriteFixture.Delete("second"), new NetworkOperationRequest { OperationId = "third", Operation = operation.Operation, Target = operation.Target, Changes = operation.Changes } }, false));
-        var response = CanonicalJson.Deserialize<NetworkGuardedWriteResponse>(NetworkGuardedWriteMcpTests.Document(reply).GetRawText());
-        Assert.Equal(1, requests.Methods().Count(m => m == "configure_network_device"));
+            new WriteCall<NetworkOperationRequest>(new[] { operation, NetworkGuardedWriteFixture.Delete("second") }, false));
+        var response = CanonicalJson.Deserialize<NetworkGuardedWriteResponse>(CanonicalToolDocument.Read(reply).GetRawText());
+        Assert.Single(requests.Methods(), m => m == "configure_network_device");
         Assert.DoesNotContain("delete_subnet", requests.Methods());
-        Assert.Equal("succeeded", response.Batch!.Operations[0].Status);
-        Assert.Equal("failed", response.Batch.Operations[1].Status);
-        Assert.Equal("validation_error", response.Batch.Operations[1].Failure!.Category);
-        Assert.Equal("skipped", response.Batch.Operations[2].Status);
-        Assert.Equal("192.168.12.7", response.Batch.Operations[0].Result!.Value.GetProperty("appliedSettings").GetProperty("Address").GetString());
-        Assert.Equal(CanonicalJson.Serialize(response.Effects[0].Effect!.Target.InterfacePath),
-            CanonicalJson.Serialize(response.Verification!.Operations[0].Evidence!.Identity.InterfacePath));
+        Assert.Equal("failed", response.Batch!.Operations[0].Status);
+        Assert.Equal("engineering_rejected", response.Batch.Operations[0].Failure!.Category);
+        Assert.Equal("10.0.0.5", response.Batch.Operations[0].Result!.Value.GetProperty("appliedSettings").GetProperty("Address").GetString());
+        Assert.Equal("skipped", response.Batch.Operations[1].Status);
+        Assert.Empty(response.Verification!.Operations);
         AssertQualifiedAudit(reply, audit);
     }
 
@@ -468,154 +557,17 @@ public sealed class NetworkGuardedWriteBudgetTests(ITestOutputHelper output)
         operation.Changes = new() { IpAddress = "192.168.12.7", SubnetMask = "255.255.255.0" };
         var reply = await fixture.Runner.RunAsync(new NetworkWriteDomain(fixture.Client),
             new WriteCall<NetworkOperationRequest>(new[] { operation }, false));
-        var response = CanonicalJson.Deserialize<NetworkGuardedWriteResponse>(NetworkGuardedWriteMcpTests.Document(reply).GetRawText());
-        Assert.False(response.Success);
-        Assert.Equal("failed", response.Batch!.Operations[0].Status);
-        Assert.NotNull(response.Effects[0].Effect!.Target.InterfacePath);
+        var response = CanonicalJson.Deserialize<NetworkGuardedWriteResponse>(CanonicalToolDocument.Read(reply).GetRawText());
+        Assert.True(response.Success);
+        Assert.Equal("succeeded", response.Batch!.Operations[0].Status);
+        Assert.Empty(response.Effects);
         Assert.Equal("192.168.12.7", response.Batch.Operations[0].Result!.Value.GetProperty("appliedSettings").GetProperty("Address").GetString());
-        Assert.True(response.Batch.Operations[0].Result!.Value.GetProperty("skippedSettings").TryGetProperty("SubnetMask", out _));
+        Assert.False(response.Batch.Operations[0].Result!.Value.GetProperty("appliedSettings").TryGetProperty("SubnetMask", out _));
         AssertQualifiedAudit(reply, audit);
     }
 
     // Supplemental post-implementation boundary checks; these are not the causal RED evidence.
-    [Fact]
-    public async Task Supplemental_SmallDiagnosticsTogetherOverflowItem_KeepExactCore()
-    {
-        using var audit = new TempAuditDirectory();
-        const string scenario = "network-qualified-read";
-        using var fixture = await NetworkGuardedWriteFixture.CreateAsync(audit, scenario);
-        var response = await fixture.RunAsync(false, await QualifiedConfigure(fixture, scenario, "one"));
-        var evidence = response.Verification!.Operations[0].Evidence!;
-        var identity = CanonicalJson.Serialize(evidence.Identity);
-        var itemLimit = new[] { CanonicalJson.Serialize(response.Effects[0].Effect).Length,
-            CanonicalJson.Serialize(response.Batch!.Operations[0].Result).Length,
-            CanonicalJson.Serialize(response.Verification.FinalChecks).Length,
-            CanonicalJson.Serialize(evidence).Length }.Max() + 1;
-        evidence.Message = new string('m', 450);
-        evidence.Checks[0].Message = new string('c', 450);
-        Assert.True(CanonicalJson.Serialize(evidence).Length > itemLimit);
-        var bounded = NetworkWritePayloadBudget.Apply(response, maxItemChars: itemLimit);
-        Assert.NotNull(bounded.Verification!.Operations[0].Evidence);
-        Assert.Equal(identity, CanonicalJson.Serialize(bounded.Verification.Operations[0].Evidence!.Identity));
-        Assert.Equal("192.168.12.7", bounded.Verification.Operations[0].Evidence!.Checks[0].Expected);
-        Assert.InRange(CanonicalJson.Serialize(bounded.Verification.Operations[0].Evidence).Length, 0, itemLimit);
-        Assert.NotNull(bounded.Omission);
-        Assert.False(bounded.Success);
-    }
 
-    [Fact]
-    public async Task Supplemental_WorkerGeneratedIdentityOverflow_RetainsKnownQualifiedRecoveryAndExecutionStatus()
-    {
-        using var audit = new TempAuditDirectory();
-        const string scenario = "network-qualified-read";
-        using var fixture = await NetworkGuardedWriteFixture.CreateAsync(audit, scenario);
-        var response = await fixture.RunAsync(false, await QualifiedConfigure(fixture, scenario, "one"));
-        var originalPath = CanonicalJson.Serialize(response.Effects[0].Effect!.Target.InterfacePath);
-        var operation = new NetworkOperationRequest { OperationId = "generated", Operation = "create_subnet",
-            Subnet = new() { Name = "created", NetworkType = "Ethernet" } };
-        var generatedId = new string('s', 70000);
-        var generatedEvidence = new NetworkMutationVerificationInfo { Status = "passed",
-            Identity = new() { SubnetId = generatedId }, Checks = new()
-            {
-                new() { Name = "subnetIdentity", Expected = generatedId, Observed = generatedId, Status = "passed" },
-                new() { Name = "Name", Expected = "created", Observed = "created", Status = "passed" },
-                new() { Name = "TypeIdentifier", Expected = "System:Subnet.Ethernet", Observed = "System:Subnet.Ethernet", Status = "passed" },
-                new() { Name = "networkDeviceCountUnchanged", Expected = "1", Observed = "1", Status = "passed" }
-            } };
-        var typed = new SubnetLifecycleResultInfo { SubnetId = generatedId, Name = "created",
-            NetworkDeviceCount = 1, NetworkDeviceCountUnchanged = true, Verification = generatedEvidence };
-        var projected = NetworkPayloadContract.Project(operation, WorkerCallResult.Ok(WorkerJson.SerializePayload(typed)), requireVerification: true);
-        Assert.Equal("succeeded", projected.Status);
-        response = response with
-        {
-            Batch = StructuredOperationBatch.FromItems(response.Batch!.Operations.Append(projected).ToArray()),
-            Verification = response.Verification! with
-            {
-                Operations = response.Verification.Operations.Append(new("generated", "create_subnet", "passed", generatedEvidence, null)).ToArray(),
-                FinalChecks = response.Verification.FinalChecks.Append(NetworkFinalCheck.Subnet(generatedId, "exists") with
-                    { Expected = "true", Observed = "true", Status = "passed" }).ToArray()
-            }
-        };
-        var bounded = NetworkWritePayloadBudget.Apply(response);
-        Assert.False(bounded.Success);
-        Assert.Equal("applied", bounded.Phase);
-        Assert.NotNull(bounded.Effects[0].Effect);
-        Assert.Equal(originalPath, CanonicalJson.Serialize(bounded.Effects[0].Effect!.Target.InterfacePath));
-        Assert.Equal("192.168.12.7", bounded.Batch!.Operations[0].Result!.Value.GetProperty("appliedSettings").GetProperty("Address").GetString());
-        Assert.Equal("succeeded", bounded.Batch.Operations[1].Status);
-        Assert.NotNull(bounded.Batch.Operations[1].Omission);
-        Assert.NotNull(bounded.Verification!.Operations[1].Omission);
-        Assert.InRange(CanonicalJson.Serialize(bounded).Length, 0, 180000);
-    }
-    [Fact]
-    public async Task KnownPriorValues_FinalItemOverflow_RefusesBeforeMutation()
-    {
-        using var audit = new TempAuditDirectory();
-        Directory.CreateDirectory(audit.Path);
-        using var requests = new FakeWorkerRequestLog(audit.Path);
-        const string scenario = "network-qualified-budget-known-observations";
-        using var fixture = await NetworkGuardedWriteFixture.CreateAsync(audit, scenario);
-        var operation = await QualifiedConfigure(fixture, scenario, "known");
-        operation.Changes = new() { IpAddress = new string('b', 333),
-            SubnetMask = new string('n', 333), PnDeviceName = new string('q', 334) };
-        var plan = await new NetworkWritePlanner(fixture.Client).PlanAsync(new[] { operation });
-        Assert.True(plan.Success);
-        var effect = plan.Items[0].Effect!;
-        var encodedOwner = NetworkInterfacePathEncoding.Encode(effect.Target.InterfacePath!);
-        // Feed a valid failed immediate observation through the production final verifier;
-        // preparation's exact old scalar values remain in the ordinary FakeWorker state.
-        var immediate = new NetworkMutationVerificationInfo { Status = "failed",
-            Identity = new() { DeviceName = effect.Target.DeviceName!, NodeId = effect.Target.NodeId!,
-                InterfacePath = effect.Target.InterfacePath!.ToList() }, Checks = effect.RequestedSettings.Select(pair => new NetworkVerificationCheckInfo
-            { Name = pair.Key, Expected = pair.Value,
-                Observed = effect.CurrentSettings[pair.Key].Value!.Value!.ToString(),
-                Status = "failed", Message = "The attempted setting retained its known old value." }).ToList() };
-        var typedResult = new ConfigureNetworkDeviceResultInfo { DeviceName = effect.Target.DeviceName!,
-            AppliedSettings = new(effect.RequestedSettings), Verification = immediate };
-        var prepared = NetworkIdentityResolver.BindPreparedTarget(operation, effect.Target);
-        var projected = NetworkPayloadContract.Project(prepared, WorkerCallResult.Ok(WorkerJson.SerializePayload(typedResult)),
-            requireVerification: true);
-        Assert.Equal("failed", projected.Status);
-        var observations = new Dictionary<string, NetworkWriteEffect> { [operation.OperationId] = effect };
-        var verification = await new NetworkWriteVerifier(fixture.Client, observations, observations).VerifyAsync(StructuredOperationBatch.FromItems(new[] { projected }),
-            new Dictionary<string, NetworkMutationVerificationInfo> { [operation.OperationId] = immediate });
-        var effectChars = CanonicalJson.Serialize(effect).Length;
-        var evidenceChars = CanonicalJson.Serialize(immediate).Length;
-        var resultChars = CanonicalJson.Serialize(typedResult).Length;
-        var finalChars = CanonicalJson.Serialize(verification.FinalChecks).Length;
-        var reservation = NetworkWritePayloadBudget.MeasurePreparedCore(new[] { operation }, plan.Items);
-        output.WriteLine($"Encoded owner={CanonicalJson.Serialize(encodedOwner).Length}; effect={effectChars}; result={resultChars}; immediate={evidenceChars}; finalChecks={finalChars}; reservation={reservation}.");
-        Assert.InRange(effectChars, 0, 60000);
-        Assert.InRange(resultChars, 0, 60000);
-        Assert.InRange(evidenceChars, 0, 60000);
-        Assert.True(finalChars > 60000);
-        Assert.All(verification.FinalChecks.Where(c => c.Field is "Address" or "SubnetMask" or "PnDeviceName"),
-            c => Assert.Equal(7000, c.Observed!.Length));
-        var reply = await fixture.Runner.RunAsync(new NetworkWriteDomain(fixture.Client),
-            new WriteCall<NetworkOperationRequest>(new[] { operation }, false));
-        var deliveredDocument = NetworkGuardedWriteMcpTests.Document(reply);
-        output.WriteLine($"Delivered phase={deliveredDocument.GetProperty("phase").GetString()}; writes={requests.Methods().Count(m => m == "configure_network_device")}.");
-        if (deliveredDocument.GetProperty("phase").GetString() == "applied")
-        {
-            // This witnesses the old implementation's actual post-mutation failure in RED.
-            var delivered = CanonicalJson.Deserialize<NetworkGuardedWriteResponse>(deliveredDocument.GetRawText());
-            Assert.Equal("failed", delivered.Batch!.Operations[0].Status);
-            Assert.All(delivered.Verification!.Operations[0].Evidence!.Checks, c => Assert.Equal(7000, c.Observed!.Length));
-            Assert.NotNull(delivered.Verification.Omission);
-            Assert.Empty(delivered.Verification.FinalChecks);
-            var after = await NetworkWritePlanner.ReadCurrentStateAsync(fixture.Client);
-            var oldNode = after.State!.Devices[0].Items[0].Items[0].NetworkInterfaces[0].Nodes[0];
-            Assert.Equal(7000, oldNode.IpAddress!.Length);
-            Assert.Equal(7000, oldNode.SubnetMask!.Length);
-            Assert.Equal(7000, oldNode.PnDeviceName!.Length);
-            output.WriteLine("Actual attempted item failed; all three known old values remain 7000 characters; required final checks were omitted after mutation.");
-        }
-        Assert.DoesNotContain("configure_network_device", requests.Methods());
-        Assert.True(reply.IsError);
-        var document = NetworkGuardedWriteMcpTests.Document(reply);
-        Assert.Equal("validation_error", document.GetProperty("error").GetProperty("category").GetString());
-        AssertQualifiedAudit(reply, audit);
-    }
     private static async Task<NetworkOperationRequest> QualifiedConfigure(NetworkGuardedWriteFixture fixture, string scenario, string id)
     {
         var snapshot = await NetworkWritePlanner.ReadCurrentStateAsync(fixture.Client);
@@ -630,31 +582,28 @@ public sealed class NetworkGuardedWriteBudgetTests(ITestOutputHelper output)
     {
         var text = Assert.Single(reply.Content.OfType<TextContentBlock>()).Text;
         Assert.InRange(text.Length, 0, 180000);
-        Assert.Equal(text, ((JsonElement)reply.StructuredContent!).GetRawText());
+        CanonicalToolDocument.Read(reply);
         var record = CanonicalJson.Deserialize<WriteAuditRecord>(Assert.Single(NetworkGuardedWriteMcpTests.AuditLines(audit.Path)));
         Assert.Equal(text, record.ResponseText);
         Assert.Equal("sha256:" + ContentHashRules.Sha256Hex(text), record.ResponseHash);
     }
-    private static NetworkGuardedWriteResponse Compose(WriteReport<NetworkWriteEffect, NetworkWriteVerification> report)
+    private static NetworkGuardedWriteResponse Compose(WriteReport<NetworkWriteEffect, WriteVerification> report)
     {
         using var client = new OpennessWorkerClient(new ProjectSessionBinding(null));
         return new NetworkWriteDomain(client).Compose(report);
     }
 
-    private static WriteReport<NetworkWriteEffect, NetworkWriteVerification> Report(string value)
+    private static WriteReport<NetworkWriteEffect, WriteVerification> Report(string value)
     {
-        var evidence = new NetworkMutationVerificationInfo { Status = "passed",
-            Identity = new() { DeviceName = value }, Checks = new() { new() { Name = "setting", Expected = value, Observed = value, Status = "passed" } } };
         var target = new NetworkWriteTargetEvidence("one", "configure_network_device", value, null,
             Array.Empty<string>(), null, null, "node", null, null, null, null);
         var effect = new NetworkWriteEffect("configure_network_device", target,
-            new Dictionary<string, string> { ["PnDeviceName"] = value }, new Dictionary<string, NetworkAttributeInfo>(),
-            Array.Empty<NetworkNodeIdentityInfo>(), true, 1);
+            new Dictionary<string, string> { ["PnDeviceName"] = value }, new Dictionary<string, string?>(),
+            Array.Empty<NetworkNodeIdentityInfo>(), true);
         return new("applied", true, null, Array.Empty<string>(), Array.Empty<WriteGuardReport>(),
             new[] { new WriteEffect<NetworkWriteEffect>("one", effect) },
             StructuredOperationBatch.FromItems(new[] { new StructuredOperationItem("one", "configure_network_device", "succeeded",
                 CanonicalJson.ToElement(new { value }), null, null, null, Array.Empty<string>()) }),
-            new NetworkWriteVerification(true, new[] { new NetworkOperationVerification("one", "configure_network_device", "passed", evidence, null) },
-                evidence.Checks.Select(c => NetworkFinalCheck.Write(c.Name) with { Status = c.Status, Expected = c.Expected, Observed = c.Observed }).ToArray(), null));
+            new WriteVerification(true, new[] { new WriteOperationVerification("one", true, "trusted", null, null, "completed") }, null));
     }
 }

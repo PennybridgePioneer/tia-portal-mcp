@@ -1,3 +1,4 @@
+using TiaMcpServer.Contracts.Paths;
 using TiaMcpServer.Contracts.Safety;
 
 namespace TiaMcpServer.Diagnostics.Checks;
@@ -57,7 +58,7 @@ public sealed class ProjectBindingCheck : IDiagnosticCheck
                 evidence);
         }
 
-        if (!Path.IsPathFullyQualified(configuredPath))
+        if (!WindowsPath.IsPathFullyQualified(configuredPath))
         {
             return new DiagnosticCheckResult(
                 Id,
@@ -68,7 +69,7 @@ public sealed class ProjectBindingCheck : IDiagnosticCheck
                 evidence);
         }
 
-        var extension = Path.GetExtension(configuredPath);
+        var extension = WindowsPath.GetExtension(configuredPath);
         if (!string.Equals(extension, ".ap20", StringComparison.OrdinalIgnoreCase)
             && !string.Equals(extension, ".ap21", StringComparison.OrdinalIgnoreCase))
         {
@@ -84,7 +85,7 @@ public sealed class ProjectBindingCheck : IDiagnosticCheck
         string fullPath;
         try
         {
-            fullPath = Path.GetFullPath(configuredPath);
+            fullPath = WindowsPath.GetFullPath(configuredPath);
         }
         catch (Exception ex)
         {

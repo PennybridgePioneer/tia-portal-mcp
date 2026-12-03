@@ -1,6 +1,8 @@
 using System.Text.Json;
 using TiaMcpServer.Contracts.Block;
 using TiaMcpServer.Contracts.Json;
+using TiaMcpServer.Contracts.Network;
+using TiaMcpServer.Contracts.Plc;
 using TiaMcpServer.Contracts.Worker;
 using Xunit;
 
@@ -9,6 +11,96 @@ namespace TiaMcpServer.Tests.Worker;
 public class WorkerResponseJsonTests
 {
     private static readonly JsonSerializerOptions JsonOptions = WorkerJson.Envelope;
+
+    [Fact]
+    public void NetworkExecution_RoundTripsAndDistinguishesConditionalEnvelopeFromNullableMembers()
+    {
+        var response = new WorkerResponse
+        {
+            Success = false,
+            NetworkWriteExecution = new()
+            {
+                MutationState = NetworkWriteExecutionInfo.Possible,
+                Target = new() { Kind = NetworkWriteExecutionTargetInfo.Subnet, SubnetId = "Subnet#1" },
+            },
+        };
+        var json = JsonSerializer.Serialize(response, JsonOptions);
+        using var document = JsonDocument.Parse(json);
+        var target = document.RootElement.GetProperty("networkWriteExecution").GetProperty("target");
+        Assert.Equal(JsonValueKind.Null, target.GetProperty("deviceName").ValueKind);
+        Assert.Equal(JsonValueKind.Null, target.GetProperty("nodeId").ValueKind);
+        Assert.Equal(JsonValueKind.Null, target.GetProperty("interfacePath").ValueKind);
+        var restored = JsonSerializer.Deserialize<WorkerResponse>(json, JsonOptions)!;
+        Assert.Equal("Subnet#1", restored.NetworkWriteExecution!.Target!.SubnetId);
+        Assert.Equal(NetworkWriteExecutionInfo.Possible, restored.NetworkWriteExecution.MutationState);
+
+        response.NetworkWriteExecution!.Target = null;
+        using var withoutTarget = JsonDocument.Parse(JsonSerializer.Serialize(response, JsonOptions));
+        Assert.Equal(JsonValueKind.Null, withoutTarget.RootElement.GetProperty("networkWriteExecution").GetProperty("target").ValueKind);
+        response.NetworkWriteExecution = null;
+        Assert.DoesNotContain("networkWriteExecution", JsonSerializer.Serialize(response, JsonOptions));
+    }
+
+    [Fact]
+    public void PlcExecution_RoundTripsAndWritesRequiredNullableMembersInsideEnvelope()
+    {
+        var response = new WorkerResponse
+        {
+            Success = false,
+            PlcWriteExecution = new()
+            {
+                MutationState = PlcWriteMutationStates.Possible,
+                Target = new()
+                {
+                    Kind = "Block", DeviceName = "Device", PlcName = "PLC",
+                    Name = "Main", BlockPath = "PLC/Blocks/Main",
+                },
+            },
+        };
+        var json = JsonSerializer.Serialize(response, JsonOptions);
+        using var document = JsonDocument.Parse(json);
+        var target = document.RootElement.GetProperty("plcWriteExecution").GetProperty("target");
+        Assert.Equal(JsonValueKind.Null, target.GetProperty("folderPath").ValueKind);
+        Assert.Equal(JsonValueKind.Null, target.GetProperty("tableName").ValueKind);
+        Assert.Equal(JsonValueKind.Null, target.GetProperty("typePath").ValueKind);
+        var restored = JsonSerializer.Deserialize<WorkerResponse>(json, JsonOptions)!;
+        Assert.Equal("PLC/Blocks/Main", restored.PlcWriteExecution!.Target!.BlockPath);
+        Assert.Equal(PlcWriteMutationStates.Possible, restored.PlcWriteExecution.MutationState);
+        Assert.DoesNotContain("plcWriteExecution", JsonSerializer.Serialize(new WorkerResponse { Success = true }, JsonOptions));
+    }
+
+    [Fact]
+    public void PlcExecution_ExplicitNullTargetSurvivesEnvelopeNullOmission()
+    {
+        var json = JsonSerializer.Serialize(new WorkerResponse
+        {
+            Success = false,
+            PlcWriteExecution = new() { MutationState = PlcWriteMutationStates.None },
+        }, JsonOptions);
+        using var document = JsonDocument.Parse(json);
+        Assert.Equal(JsonValueKind.Null, document.RootElement.GetProperty("plcWriteExecution").GetProperty("target").ValueKind);
+    }
+
+    [Fact]
+    public void ConfigureNetworkDeviceOutcome_RoundTripsOnFailedResponseAndOmittedOtherwise()
+    {
+        var response = new WorkerResponse
+        {
+            Success = false, Error = "rejected", FailureCategory = WorkerFailureCategories.EngineeringRejected,
+            ConfigureNetworkDeviceOutcome = new ConfigureNetworkDeviceResultInfo
+            {
+                DeviceName = "PLC_1", AppliedSettings = { ["Address"] = "10.0.0.1" }
+            }
+        };
+        var json = JsonSerializer.Serialize(response, JsonOptions);
+        var restored = JsonSerializer.Deserialize<WorkerResponse>(json, JsonOptions)!;
+
+        Assert.Equal("PLC_1", restored.ConfigureNetworkDeviceOutcome!.DeviceName);
+        Assert.Equal("10.0.0.1", Assert.Single(restored.ConfigureNetworkDeviceOutcome.AppliedSettings).Value);
+        Assert.Equal(WorkerFailureCategories.EngineeringRejected, restored.FailureCategory);
+        Assert.DoesNotContain("configureNetworkDeviceOutcome", JsonSerializer.Serialize(
+            new WorkerResponse { Success = true }, JsonOptions));
+    }
 
     [Fact]
     public void SerializesWarningsWithCamelCaseWireName()

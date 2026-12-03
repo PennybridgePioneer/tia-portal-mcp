@@ -17,12 +17,23 @@ namespace TiaMcpServer.FakeWorker.Plc;
 /// of Locked fail, to model unreadable content.
 /// With <c>inventoryIncomplete</c> the inventory reports a PLC whose tag tables could not be read;
 /// <c>incompleteAfterWrite</c> does the same once any write succeeded (late block, failed verification);
+/// <c>exportLostAfterWrite</c> makes block exports fail once any write succeeded (the post-write hash re-export);
 /// <c>driftAtImport</c> edits block content just before an import checks its hash (a TIA UI edit);
+/// <c>driftAfterWrite</c> changes exports after an earlier mutation, exercising a dependent late replan;
 /// <c>skippedBlock</c> makes the tree walker report an unreadable block under PLC_1's program blocks.
+/// Creating the tag <c>RejectedByPortal</c>, or a block, block group or tag table whose name is taken, fails as Portal's own
+/// rejection (<c>engineering_rejected</c> with Siemens evidence): the worker no longer pre-checks those names.
+/// Creating a tag whose name the table already holds returns the live-captured Siemens document verbatim.
+/// Source comments <c>// fixture: shared-compile-errors</c>, <c>// fixture: shared-compile-worker-failure</c>,
+/// and <c>// fixture: shared-compile-malformed</c> select the corresponding later compile outcome on that PLC.
 /// </summary>
 sealed class PlcWriteRoundtripScenario(Func<string, BlockImportOutcomeInfo> completedOutcome, bool inventoryIncomplete = false,
-    bool incompleteAfterWrite = false, bool driftAtImport = false, bool skippedBlock = false)
+    bool incompleteAfterWrite = false, bool driftAtImport = false, bool skippedBlock = false, bool exportLostAfterWrite = false,
+    bool driftAfterWrite = false, string? importFailure = null, bool invalidImportOutcome = false,
+    bool normalizeReadBackConstant = false, bool transformReadBackOnCompile = false)
 {
+    private const string RejectedTagName = "RejectedByPortal";
+
     private static readonly StringComparer Names = StringComparer.OrdinalIgnoreCase;
 
     private sealed class Group(string name, bool isSystem = false)
@@ -45,30 +56,63 @@ sealed class PlcWriteRoundtripScenario(Func<string, BlockImportOutcomeInfo> comp
     private readonly List<Plc> _plcs = Fixture();
     private readonly Dictionary<string, string> _content = new(Names);
     private bool _wrote;
+    private PlcWriteExecutionInfo? _execution;
 
     private bool InventoryIncomplete => inventoryIncomplete || incompleteAfterWrite && _wrote;
 
     public string Handle(string line, string? fallbackProjectPath)
     {
         var request = JsonSerializer.Deserialize<WorkerRequest>(line, WorkerJson.Envelope)!;
+        _execution = IsMutation(request.Method) ? new PlcWriteExecutionInfo { MutationState = PlcWriteMutationStates.None } : null;
         try
         {
             var response = Dispatch(request, fallbackProjectPath);
-            _wrote |= request.Method is not ("list_tag_tables" or "browse_project_tree_v3_snapshot" or "get_block_content" or "get_type_content" or "read_hardware_config");
-            return response;
+            _wrote |= request.Method is not ("list_tag_tables" or "browse_project_tree_v3_snapshot" or "get_block_content" or "get_type_content" or "read_hardware_config" or "compile_check");
+            return WithExecution(response);
         }
         catch (WorkerOperationException ex)
         {
-            // A refused import never started; the client requires that evidence on every block-import failure.
+            // These exception fixtures do not commit replacement content. Keep that target-import
+            // outcome separate from the execution envelope's possible native mutation.
             var notStarted = request.Method != "update_block_logic" ? null : new BlockImportOutcomeInfo
             {
                 ImportStage = "not_started", ImportResultState = "unavailable", TargetMutationCommitted = false, CompileStage = "not_started",
                 FinalReadStage = "not_started", ContentRelation = "unknown",
                 TemporarySourceState = request.Format == SourceFormatNames.Source ? "not_created" : "not_applicable",
             };
-            return JsonSerializer.Serialize(new WorkerResponse { Success = false, FailureCategory = ex.FailureCategory, Error = ex.Message, BlockImportOutcome = notStarted }, WorkerJson.Envelope);
+            return JsonSerializer.Serialize(new WorkerResponse { Success = false, FailureCategory = ex.FailureCategory, Error = ex.Message, BlockImportOutcome = notStarted, EngineeringError = ex.EngineeringError, PlcWriteExecution = _execution }, WorkerJson.Envelope);
         }
     }
+
+    private static bool IsMutation(string method)
+        => method is "update_block_logic" or "update_type_content" or "create_block" or "delete_block"
+            or "create_block_group" or "delete_block_group" or "create_tag_table" or "delete_tag_table"
+            or "create_tag" or "update_tag" or "delete_tag" or "create_user_constant"
+            or "update_user_constant" or "delete_user_constant";
+
+    private string WithExecution(string document)
+    {
+        if (_execution is null) return document;
+        var response = JsonSerializer.Deserialize<WorkerResponse>(document, WorkerJson.Envelope)!;
+        response.PlcWriteExecution = _execution;
+        return JsonSerializer.Serialize(response, WorkerJson.Envelope);
+    }
+
+    private void MutationBoundary()
+        => _execution = new PlcWriteExecutionInfo { Target = _execution?.Target, MutationState = PlcWriteMutationStates.Possible };
+
+    private void Target(Plc plc, string kind, string? name = null, string? blockPath = null,
+        string? typePath = null, TagTableInfo? table = null)
+        => _execution = new PlcWriteExecutionInfo
+        {
+            MutationState = _execution?.MutationState ?? PlcWriteMutationStates.None,
+            Target = new PlcWriteExecutionTargetInfo
+            {
+                Kind = kind, DeviceName = plc.Device, PlcName = plc.Software,
+                FolderPath = table?.FolderPath, TableName = table?.Name, Name = name,
+                BlockPath = blockPath, TypePath = typePath,
+            },
+        };
 
     private string Dispatch(WorkerRequest request, string? fallbackProjectPath)
         => request.Method switch
@@ -89,6 +133,7 @@ sealed class PlcWriteRoundtripScenario(Func<string, BlockImportOutcomeInfo> comp
                 "get_type_content" => ExportType(request),
                 "update_block_logic" => UpdateBlock(request),
                 "update_type_content" => UpdateType(request),
+                "compile_check" => Compile(request),
                 "create_block" or "delete_block" or "create_block_group" or "delete_block_group" => BlockWrite(request),
                 _ => TagWrite(request),
             };
@@ -198,6 +243,7 @@ sealed class PlcWriteRoundtripScenario(Func<string, BlockImportOutcomeInfo> comp
     private string Export(WorkerRequest request)
     {
         var (plc, _, block, path) = ResolveBlock(request.BlockPath!);
+        if (exportLostAfterWrite && _wrote) Throw(WorkerFailureCategories.WorkerOperationFailed, "The block could not be exported after the write.");
         if (block == "Locked") Throw(WorkerFailureCategories.WorkerOperationFailed, "The block could not be exported: access denied.");
         if (block == "Empty_DB") return Ok(string.Empty);
         return Ok(Content(plc, path, request.Format ?? SourceFormatNames.Xml));
@@ -211,12 +257,76 @@ sealed class PlcWriteRoundtripScenario(Func<string, BlockImportOutcomeInfo> comp
 
     private string UpdateBlock(WorkerRequest request)
     {
-        var (plc, _, _, path) = ResolveBlock(request.BlockPath!);
         var format = request.Format ?? SourceFormatNames.Xml;
+        if (request.DeferBlockCompilation && format != SourceFormatNames.Source)
+            Throw(WorkerFailureCategories.ValidationError, "Block compilation can only be deferred for source imports.");
+        var (plc, _, block, path) = ResolveBlock(request.BlockPath!);
+        Target(plc, "Block", block, blockPath: path);
         if (driftAtImport) _content[Key(path, format)] = "<Block edited-in-tia-ui=\"true\"/>";
         RequireHash(request, format, Content(plc, path, format));
-        _content[Key(path, format)] = request.Content!;
-        return JsonSerializer.Serialize(new WorkerResponse { Success = true, Payload = "Import succeeded.", BlockImportOutcome = completedOutcome(format) }, WorkerJson.Envelope);
+        MutationBoundary();
+        // Item-local source fixtures preserve earlier committed imports in the same batch.
+        if (request.Content!.Contains("// fixture: shared-import-generation-failure", StringComparison.Ordinal))
+            throw PortalRejection("The scripted source generation was rejected.");
+        if (importFailure is not null)
+        {
+            if (importFailure == WorkerFailureCategories.EngineeringRejected) throw PortalRejection("The block import was rejected.");
+            Throw(importFailure, "The scripted block import failed.");
+        }
+        _content[Key(path, format)] = normalizeReadBackConstant
+            ? request.Content!.Replace("<ConstantType>LReal</ConstantType>", "<ConstantType>Real</ConstantType>", StringComparison.Ordinal)
+            : request.Content!;
+        if (invalidImportOutcome || request.Content.Contains("// fixture: shared-import-protocol-error", StringComparison.Ordinal))
+            return JsonSerializer.Serialize(new WorkerResponse { Success = true, Payload = "Import succeeded." }, WorkerJson.Envelope);
+        var outcome = completedOutcome(format);
+        if (request.DeferBlockCompilation)
+            outcome = outcome with { CompileStage = "deferred", CompileReport = null, CompileDetailsOmitted = false };
+        if (request.Content.Contains("// fixture: shared-import-committed-failure", StringComparison.Ordinal))
+            return JsonSerializer.Serialize(new WorkerResponse
+            {
+                Success = false, FailureCategory = WorkerFailureCategories.WorkerOperationFailed,
+                Error = "The scripted final read failed after the source import committed.",
+                BlockImportOutcome = outcome with { FinalReadStage = "unavailable", TargetPresent = null, ContentRelation = "unknown" },
+            }, WorkerJson.Envelope);
+        return JsonSerializer.Serialize(new WorkerResponse { Success = true, Payload = "Import succeeded.", BlockImportOutcome = outcome }, WorkerJson.Envelope);
+    }
+
+    private string Compile(WorkerRequest request)
+    {
+        if (request.BlockPath is not null)
+            Throw(WorkerFailureCategories.ValidationError, "Shared compilation requires a null blockPath.");
+        var plcs = _plcs.Where(p => request.PlcName is null || Matches(p, request.PlcName)).ToArray();
+        if (transformReadBackOnCompile)
+        {
+            foreach (var key in _content.Keys.Where(key => plcs.Any(plc =>
+                key.StartsWith($"source:{plc.Software}/", StringComparison.OrdinalIgnoreCase))).ToArray())
+                _content[key] = _content[key].Replace("READBACK_BEFORE_COMPILE", "READBACK_AFTER_COMPILE", StringComparison.Ordinal);
+        }
+        var content = plcs.SelectMany(p => _content.Where(entry => entry.Key.StartsWith($"source:{p.Software}/", StringComparison.OrdinalIgnoreCase)))
+            .Select(entry => entry.Value).ToArray();
+        if (content.Any(value => value.Contains("// fixture: shared-compile-worker-failure", StringComparison.Ordinal)))
+            Throw(WorkerFailureCategories.WorkerOperationFailed, "The scripted shared compile failed.");
+        if (content.Any(value => value.Contains("// fixture: shared-compile-malformed", StringComparison.Ordinal)))
+            return Ok("{\"untrustedCompilePayload\":\"not a compile report\"}");
+
+        var report = new CompileCheckReport
+        {
+            Scope = "plc",
+            BlockPath = null,
+            Plcs = plcs.Select(plc =>
+            {
+                var errors = _content.Any(entry => entry.Key.StartsWith($"source:{plc.Software}/", StringComparison.OrdinalIgnoreCase)
+                    && entry.Value.Contains("// fixture: shared-compile-errors", StringComparison.Ordinal)) ? 1 : 0;
+                return new PlcCompileInfo
+                {
+                    PlcName = plc.Software, DeviceName = plc.Device, State = errors == 0 ? "Success" : "Error", ErrorCount = errors,
+                    Messages = errors == 0 ? new() : new() { new() { Severity = "Error", Description = "The scripted source has a compile error.", Path = "Blocks" } },
+                };
+            }).ToList(),
+        };
+        report.TotalErrorCount = report.Plcs.Sum(plc => plc.ErrorCount);
+        report.OverallState = report.TotalErrorCount == 0 ? "Success" : "Error";
+        return Ok(report);
     }
 
     private string UpdateType(WorkerRequest request)
@@ -224,7 +334,9 @@ sealed class PlcWriteRoundtripScenario(Func<string, BlockImportOutcomeInfo> comp
         var (plc, type) = ResolveType(request.TypePath!);
         var format = request.Format ?? SourceFormatNames.Source;
         var path = $"{plc.Software}/Types/{type}";
+        Target(plc, "Type", type, typePath: path);
         RequireHash(request, format, Content(plc, path, format));
+        MutationBoundary();
         _content[Key(path, format)] = request.Content!;
         return Ok(new PlcTypeImportResultInfo
         {
@@ -244,26 +356,36 @@ sealed class PlcWriteRoundtripScenario(Func<string, BlockImportOutcomeInfo> comp
         switch (request.Method)
         {
             case "create_block":
-                if (group.Blocks.Any(b => Names.Equals(b.Name, address.BlockName))) Throw(WorkerFailureCategories.StateChanged, "The block already exists.");
                 (number, obClass) = PickNumber(plc, request);
+                MutationBoundary();
+                if (group.Blocks.Any(b => Names.Equals(b.Name, address.BlockName))) throw PortalRejection("The block already exists.");
                 group.Blocks.Add((address.BlockName, request.BlockType!, request.BlockType == "GlobalDB" ? "DB" : request.Language ?? "LAD", number.Value));
-                path = BlocksPath(plc, address.FolderPath, address.BlockName);
+                var createdBlock = group.Blocks[^1];
+                path = BlocksPath(plc, address.FolderPath, createdBlock.Name);
+                Target(plc, "Block", createdBlock.Name, blockPath: path);
                 break;
             case "delete_block":
                 var (_, owner, block, blockPath) = ResolveBlock(request.BlockPath!);
+                Target(plc, "Block", block, blockPath: blockPath);
+                MutationBoundary();
                 owner.Blocks.RemoveAll(b => b.Name == block);
                 path = blockPath;
                 break;
             case "create_block_group":
-                if (group.Groups.Any(g => Names.Equals(g.Name, address.BlockName))) Throw(WorkerFailureCategories.StateChanged, "The block group already exists.");
-                group.Groups.Add(new Group(address.BlockName));
-                path = BlocksPath(plc, address.FolderPath, address.BlockName);
+                MutationBoundary();
+                if (group.Groups.Any(g => Names.Equals(g.Name, address.BlockName))) throw PortalRejection("The block group already exists.");
+                var createdGroup = new Group(address.BlockName);
+                group.Groups.Add(createdGroup);
+                path = BlocksPath(plc, address.FolderPath, createdGroup.Name);
+                Target(plc, "BlockGroup", createdGroup.Name, blockPath: path);
                 break;
             default:
                 var doomed = group.Groups.FirstOrDefault(g => Names.Equals(g.Name, address.BlockName))
                     ?? Throw<Group>(WorkerFailureCategories.TargetNotFound, $"Block group '{address.BlockName}' was not found.");
+                path = BlocksPath(plc, address.FolderPath, doomed.Name);
+                Target(plc, "BlockGroup", doomed.Name, blockPath: path);
+                MutationBoundary();
                 group.Groups.Remove(doomed);
-                path = BlocksPath(plc, address.FolderPath, address.BlockName);
                 break;
         }
 
@@ -289,46 +411,96 @@ sealed class PlcWriteRoundtripScenario(Func<string, BlockImportOutcomeInfo> comp
     private static IEnumerable<(string Name, string Type, string Language, int Number)> AllBlocks(Group group)
         => group.Blocks.Concat(group.Groups.SelectMany(AllBlocks));
 
+    private static WorkerOperationException PortalRejection(string message)
+        => new(WorkerFailureCategories.EngineeringRejected, "TIA Portal rejected the operation: " + message,
+            engineeringError: new EngineeringErrorInfo
+            {
+                Type = "EngineeringTargetInvocationException",
+                Message = message,
+                Inner = { new EngineeringInnerErrorInfo { Type = "InvalidOperationException", Message = "scripted cause" } },
+            });
+
+    /// <summary>Portal's create_tag collision as captured live (TIA Portal V21, English UI, 2026-10-26).</summary>
+    internal const string LiveTagCollisionMessage = "Error when calling method 'Create' of type 'Siemens.Engineering.SW.Tags.PlcTagComposition'."
+        + "\r\n\r\nAn attempt was made to create an object that already exists.";
+
+    private static WorkerOperationException LiveTagCollision()
+        => new(WorkerFailureCategories.EngineeringRejected, "TIA Portal rejected the operation: " + LiveTagCollisionMessage,
+            engineeringError: new EngineeringErrorInfo { Type = "EngineeringTargetInvocationException", Message = LiveTagCollisionMessage });
+
     private string TagWrite(WorkerRequest request)
     {
         var plc = FindPlc(request.PlcName);
         var folder = "/" + string.Join("/", (request.FolderPath ?? "/").Split('/', StringSplitOptions.RemoveEmptyEntries));
         var table = plc.Tables.FirstOrDefault(t => Names.Equals(t.FolderPath, folder) && Names.Equals(t.Name, request.TableName));
+        string? memberName = null;
         switch (request.Method)
         {
             case "create_tag_table":
-                if (plc.Tables.Any(t => Names.Equals(t.Name, request.TableName))) Throw(WorkerFailureCategories.StateChanged, "The tag table name is taken.");
+                MutationBoundary();
+                if (plc.Tables.Any(t => Names.Equals(t.Name, request.TableName))) throw PortalRejection("The tag table name is taken.");
                 plc.Tables.Add(table = new TagTableInfo { Name = request.TableName!, FolderPath = folder });
+                Target(plc, "TagTable", table: table);
                 break;
             case "delete_tag_table":
-                plc.Tables.Remove(Require(table, "tag table"));
+                var deletedTable = Require(table, "tag table");
+                Target(plc, "TagTable", table: deletedTable);
+                MutationBoundary();
+                plc.Tables.Remove(deletedTable);
                 break;
             case "create_tag":
-                Require(table, "tag table").Tags.Add(new TagInfo { Name = request.Name!, DataType = request.DataType!, LogicalAddress = request.LogicalAddress ?? string.Empty,
-                    ExternalAccessible = true, ExternalVisible = true, ExternalWritable = true });
+                Require(table, "tag table");
+                MutationBoundary();
+                if (request.Name == RejectedTagName) throw PortalRejection("scripted rejection");
+                if (table!.Tags.Any(t => Names.Equals(t.Name, request.Name))) throw LiveTagCollision();
+                var createdTag = new TagInfo { Name = request.Name!, DataType = request.DataType!, LogicalAddress = request.LogicalAddress ?? string.Empty,
+                    ExternalAccessible = true, ExternalVisible = true, ExternalWritable = true };
+                table.Tags.Add(createdTag);
+                memberName = createdTag.Name;
+                Target(plc, "Tag", memberName, table: table);
                 break;
             case "update_tag":
                 var tag = Require(Require(table, "tag table").Tags.FirstOrDefault(t => Names.Equals(t.Name, request.Name)), "tag");
+                Target(plc, "Tag", tag.Name, table: table);
+                MutationBoundary();
                 tag.Name = request.NewName ?? tag.Name;
                 tag.DataType = request.DataType ?? tag.DataType;
                 tag.LogicalAddress = request.LogicalAddress ?? tag.LogicalAddress;
                 tag.ExternalAccessible = request.ExternalAccessible ?? tag.ExternalAccessible;
                 tag.ExternalVisible = request.ExternalVisible ?? tag.ExternalVisible;
                 tag.ExternalWritable = request.ExternalWritable ?? tag.ExternalWritable;
+                memberName = tag.Name;
+                Target(plc, "Tag", memberName, table: table);
                 break;
             case "delete_tag":
-                Require(table, "tag table").Tags.Remove(Require(table!.Tags.FirstOrDefault(t => Names.Equals(t.Name, request.Name)), "tag"));
+                var deletedTag = Require(Require(table, "tag table").Tags.FirstOrDefault(t => Names.Equals(t.Name, request.Name)), "tag");
+                memberName = deletedTag.Name;
+                Target(plc, "Tag", memberName, table: table);
+                MutationBoundary();
+                table!.Tags.Remove(deletedTag);
                 break;
             case "create_user_constant":
-                Require(table, "tag table").UserConstants.Add(new UserConstantInfo { Name = request.Name!, DataType = request.DataType!, Value = request.Value });
+                Require(table, "tag table");
+                MutationBoundary();
+                var createdConstant = new UserConstantInfo { Name = request.Name!, DataType = request.DataType!, Value = request.Value };
+                table!.UserConstants.Add(createdConstant);
+                memberName = createdConstant.Name;
+                Target(plc, "UserConstant", memberName, table: table);
                 break;
             case "update_user_constant":
                 var constant = Require(Require(table, "tag table").UserConstants.FirstOrDefault(c => Names.Equals(c.Name, request.Name)), "user constant");
+                memberName = constant.Name;
+                Target(plc, "UserConstant", memberName, table: table);
+                MutationBoundary();
                 constant.DataType = request.DataType ?? constant.DataType;
                 constant.Value = request.Value ?? constant.Value;
                 break;
             case "delete_user_constant":
-                Require(table, "tag table").UserConstants.Remove(Require(table!.UserConstants.FirstOrDefault(c => Names.Equals(c.Name, request.Name)), "user constant"));
+                var deletedConstant = Require(Require(table, "tag table").UserConstants.FirstOrDefault(c => Names.Equals(c.Name, request.Name)), "user constant");
+                memberName = deletedConstant.Name;
+                Target(plc, "UserConstant", memberName, table: table);
+                MutationBoundary();
+                table!.UserConstants.Remove(deletedConstant);
                 break;
             default:
                 Throw(WorkerFailureCategories.ValidationError, $"unexpected plc-write-roundtrip method '{request.Method}'");
@@ -336,11 +508,12 @@ sealed class PlcWriteRoundtripScenario(Func<string, BlockImportOutcomeInfo> comp
         }
 
         var isConstant = request.Method.Contains("user_constant", StringComparison.Ordinal);
+        var actualTable = Require(table, "tag table");
         return Ok(new TagMutationResultInfo
         {
-            Operation = request.Method, ProjectPath = request.ProjectPath, PlcName = plc.Software, TableName = request.TableName!, FolderPath = folder,
-            TagName = request.Method.EndsWith("_tag", StringComparison.Ordinal) ? request.NewName ?? request.Name : null,
-            UserConstantName = isConstant ? request.Name : null,
+            Operation = request.Method, ProjectPath = request.ProjectPath, PlcName = plc.Software, TableName = actualTable.Name, FolderPath = actualTable.FolderPath,
+            TagName = request.Method.EndsWith("_tag", StringComparison.Ordinal) ? memberName : null,
+            UserConstantName = isConstant ? memberName : null,
         });
     }
 
@@ -395,7 +568,10 @@ sealed class PlcWriteRoundtripScenario(Func<string, BlockImportOutcomeInfo> comp
     }
 
     private string Content(Plc plc, string path, string format)
-        => _content.TryGetValue(Key(path, format), out var stored) ? stored : $"<Content of=\"{path}\" format=\"{format}\"/>";
+    {
+        var content = _content.TryGetValue(Key(path, format), out var stored) ? stored : $"<Content of=\"{path}\" format=\"{format}\"/>";
+        return driftAfterWrite && _wrote ? content + "\n<!-- changed after the prior mutation -->" : content;
+    }
 
     private static void RequireHash(WorkerRequest request, string format, string current)
     {

@@ -1,3 +1,4 @@
+using System.Text.Json;
 using TiaMcpServer.OperationBatches;
 using TiaMcpServer.Worker;
 using TiaMcpServer.Contracts.Safety;
@@ -18,6 +19,13 @@ public interface IWriteDomain<TItem, TEffect, TVerification, TResponse>
 
     bool ConfirmsEveryCall => false;
 
+    bool ConfirmsCall(IReadOnlyList<TItem> items) => ConfirmsEveryCall;
+
+    /// <summary>Opting out is safe only for domains without acknowledge guards; previews and prompting calls still plan.</summary>
+    bool PlansBeforeApply(IReadOnlyList<TItem> items) => true;
+
+    IEnumerable<string> CapabilityOperations(IReadOnlyList<TItem> items) => new[] { ToolName };
+
     string DescribeForConfirmation(IReadOnlyList<TItem> items, IReadOnlyList<ItemPlan<TEffect>> plans) => ToolName;
 
     /// <summary>Validates the items and the access mode before any worker call.</summary>
@@ -33,6 +41,12 @@ public interface IWriteDomain<TItem, TEffect, TVerification, TResponse>
     Task<ItemReplan<TEffect>> ReplanAsync(TItem item);
 
     Task<WorkerCallResult> MutateAsync(TItem item);
+
+    /// <summary>Explicit execution evidence, or null to retain the existing projected-outcome rule.</summary>
+    bool? MayHaveMutated(TItem item, WorkerCallResult result) => null;
+
+    /// <summary>The exact input selected for an attempted mutation, when the domain resolves a public request.</summary>
+    JsonElement? ResolvedOperationForAudit(TItem item) => null;
 
     /// <summary>Projects one item's worker result into its typed per-item result.</summary>
     StructuredOperationItem Project(TItem item, WorkerCallResult result);

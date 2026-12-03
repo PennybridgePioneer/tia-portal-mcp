@@ -1,3 +1,4 @@
+using TiaMcpServer.Contracts.Paths;
 using Microsoft.Win32;
 using TiaMcpServer.Diagnostics;
 
@@ -95,10 +96,18 @@ public static class TiaPortalInstallationLocator
         if (!string.IsNullOrWhiteSpace(envLocation))
         {
             var root = envLocation!.Trim().Trim('"');
-            var v20Path = Path.Combine(root, PublicApiV20Suffix);
-            AddCandidate(candidates, fileSystem, "V20", root, v20Path, $"env:{TiaPortalLocationEnvironmentVariable}", RequiredAssembliesV20);
-            var v21Path = Path.Combine(root, PublicApiSuffix);
-            AddCandidate(candidates, fileSystem, "V21", root, v21Path, $"env:{TiaPortalLocationEnvironmentVariable}", RequiredAssembliesV21);
+            var v20Path = WindowsPath.Combine(root, PublicApiV20Suffix);
+            var v21Path = WindowsPath.Combine(root, PublicApiSuffix);
+            if (fileSystem.DirectoryExists(v20Path) && !fileSystem.DirectoryExists(v21Path))
+            {
+                AddCandidate(candidates, fileSystem, "V20", root, v20Path, $"env:{TiaPortalLocationEnvironmentVariable}", RequiredAssembliesV20);
+                AddCandidate(candidates, fileSystem, "V21", root, v21Path, $"env:{TiaPortalLocationEnvironmentVariable}", RequiredAssembliesV21);
+            }
+            else
+            {
+                AddCandidate(candidates, fileSystem, "V21", root, v21Path, $"env:{TiaPortalLocationEnvironmentVariable}", RequiredAssembliesV21);
+                AddCandidate(candidates, fileSystem, "V20", root, v20Path, $"env:{TiaPortalLocationEnvironmentVariable}", RequiredAssembliesV20);
+            }
         }
 
         if (OperatingSystem.IsWindows())
@@ -114,7 +123,7 @@ public static class TiaPortalInstallationLocator
                 if (!string.IsNullOrWhiteSpace(installPathV20))
                 {
                     var root = installPathV20!.Trim().Trim('"');
-                    var path = Path.Combine(root, PublicApiV20Suffix);
+                    var path = WindowsPath.Combine(root, PublicApiV20Suffix);
                     AddCandidate(candidates, fileSystem, "V20", root, path, $"registry:{view}", RequiredAssembliesV20);
                 }
 
@@ -127,7 +136,7 @@ public static class TiaPortalInstallationLocator
                 if (!string.IsNullOrWhiteSpace(installPath))
                 {
                     var root = installPath!.Trim().Trim('"');
-                    var path = Path.Combine(root, PublicApiSuffix);
+                    var path = WindowsPath.Combine(root, PublicApiSuffix);
                     AddCandidate(candidates, fileSystem, "V21", root, path, $"registry:{view}", RequiredAssembliesV21);
                 }
             }
@@ -138,7 +147,7 @@ public static class TiaPortalInstallationLocator
             fileSystem,
             "V20",
             StandardPortalV20InstallPath,
-            Path.Combine(StandardPortalV20InstallPath, PublicApiV20Suffix),
+            WindowsPath.Combine(StandardPortalV20InstallPath, PublicApiV20Suffix),
             "default",
             RequiredAssembliesV20);
 
@@ -147,7 +156,7 @@ public static class TiaPortalInstallationLocator
             fileSystem,
             "V21",
             StandardPortalInstallPath,
-            Path.Combine(StandardPortalInstallPath, PublicApiSuffix),
+            WindowsPath.Combine(StandardPortalInstallPath, PublicApiSuffix),
             "default",
             RequiredAssembliesV21);
 
@@ -181,7 +190,7 @@ public static class TiaPortalInstallationLocator
         {
             foreach (var assembly in requiredAssemblies)
             {
-                if (!fileSystem.FileExists(Path.Combine(apiPath, assembly)))
+                if (!fileSystem.FileExists(WindowsPath.Combine(apiPath, assembly)))
                 {
                     missing.Add(assembly);
                 }

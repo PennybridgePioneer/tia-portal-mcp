@@ -17,7 +17,7 @@ installation that are surprising but expected.
 
 ### Bound-project failures
 
-- `binding_conflict` on a content read, write or compile: there is no verified project binding. Content tools act on the bound project only; with no verified binding (a configured `--project` is grounded by status first) they fail closed with `binding_conflict`; call `bind_project` first. After path, PID or generation drift, call `bind_project` with `forceRebind:true`.
+- `binding_conflict` on a content read, write or compile: there is no verified project binding. Content tools are gated on the verified binding and may also read Portal-scope global libraries of the bound Portal; with no verified binding (a configured `--project` is grounded by status first) they fail closed with `binding_conflict`; call `bind_project` first. After path, PID or generation drift, call `bind_project` with `forceRebind:true`.
 
 ### Hardware pagination cursor failures
 
@@ -86,7 +86,10 @@ worker-reported copied project path; verify it with a subsequent status or read 
 - `access_denied` naming elicitation: every actual lifecycle call in read-write requires one form
   acceptance with boolean `confirm:true`, even with no guards or only info guards. Decline, cancel,
   timeout, unsupported capability, or transport failure blocks mutation. Use a supporting client;
-  full runs lifecycle under policy without server elicitation.
+  full runs lifecycle under policy without server elicitation. Audit `confirmation.by:client` records
+  the MCP client's response, not a verified human decision; it does not prove that a person saw the
+  form. An `accept` without `confirm:true` is recorded as `unconfirmed`, not `declined`. If no form
+  appeared, check the client's elicitation/permission behavior before retrying.
 - `guard_blocked`: inspect `guards`. An existing create/save-as destination, archive inside the
   project folder, or forced close of a modified worker-owned source blocks in every mode. A dirty
   no-save close fires the acknowledge-severity `discards_unsaved_changes` guard, satisfied by client
@@ -102,8 +105,8 @@ worker-reported copied project path; verify it with a subsequent status or read 
   as needed, then explicitly `bind_project` before resuming content access. Binding
   evidence and old cursors are invalidated; the failed request is never replayed.
   Existing typed post-mutation failures and cleanup warnings can retain their own
-  categories, so inspect their outcome evidence too. The B-16/Q3 change has an
-  [verification record](../superpowers/plans/2026-10-19-worker-portal-loss.md)
+  categories, so inspect their outcome evidence too. The B-16/Q3 change has a
+  [verification report](../superpowers/acceptance/reports/2026-10-20-b16-q3-worker-portal-loss-live-verification.md)
   covering scoped Network, PLC, VCI and local-session interruption/recovery evidence.
   Candidate `e804e6f` exposed two HMI gaps: locator errors can retain
   `worker_operation_failed` after disposal and delay host invalidation; fresh HMI
