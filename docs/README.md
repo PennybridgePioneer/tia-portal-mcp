@@ -46,6 +46,7 @@ Agent-facing build and convention reference lives in [AGENTS.md](../AGENTS.md).
 | [Roadmap](../ROADMAP.md) | Directional priorities for the project as a whole |
 | [Network operations roadmap](roadmap/network-operations.md) | Phased delivery of the network tool surface and its JSON contract |
 | [Export/import format roadmap](roadmap/export-import-format.md) | Source-format exchange for UDTs, data blocks, and SCL |
+| [Remote worker over TCP concept](roadmap/remote-worker-tcp.md) | Concept for running the worker on a different PC than the server (stdio → TCP/IP) |
 | [JSON contract roadmap](roadmap/json-contract.md) | One structured JSON output contract across the tool surface: target envelope, migration phases, the conformance guard, and the retired batch tools |
 | [Improvement log](IMPROVEMENT_LOG.md) | Open follow-ups and the latest completed entry; history lives in ADRs, acceptance reports and the archive tag |
 
