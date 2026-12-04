@@ -121,6 +121,19 @@ public sealed class PersistentWorkerTransport : IDisposable
             using var document = JsonDocument.Parse(responseLine);
             try
             {
+                Plc.PlcWriteExecutionContract.ValidateEnvelope(document.RootElement);
+            }
+            catch (JsonException)
+            {
+                return new WorkerResponse
+                {
+                    Success = false,
+                    FailureCategory = WorkerFailureCategories.ProtocolError,
+                    Error = "The worker PLC execution evidence did not match its declared contract. Inspect current state before retrying."
+                };
+            }
+            try
+            {
                 Vci.VciWritePayloadContract.ValidateEnvelopeOutcome(document.RootElement);
             }
             catch (JsonException)
@@ -130,6 +143,58 @@ public sealed class PersistentWorkerTransport : IDisposable
                     Success = false,
                     FailureCategory = WorkerFailureCategories.ProtocolError,
                     Error = "The worker VCI outcome did not match its declared contract. Inspect current state before retrying."
+                };
+            }
+            try
+            {
+                Network.NetworkWriteExecutionContract.ValidateEnvelope(document.RootElement, request.Method);
+            }
+            catch (JsonException)
+            {
+                return new WorkerResponse
+                {
+                    Success = false,
+                    FailureCategory = WorkerFailureCategories.ProtocolError,
+                    Error = Network.NetworkWriteExecutionContract.RejectedEvidenceMessage,
+                };
+            }
+            try
+            {
+                Network.NetworkPayloadContract.ValidateEnvelopeOutcome(document.RootElement);
+            }
+            catch (JsonException)
+            {
+                return new WorkerResponse
+                {
+                    Success = false,
+                    FailureCategory = WorkerFailureCategories.ProtocolError,
+                    Error = "The worker configure outcome did not match its declared contract. Inspect current state before retrying."
+                };
+            }
+            try
+            {
+                Hmi.HmiWriteExecutionContract.ValidateEnvelope(document.RootElement, request.Method);
+            }
+            catch (JsonException)
+            {
+                return new WorkerResponse
+                {
+                    Success = false,
+                    FailureCategory = WorkerFailureCategories.ProtocolError,
+                    Error = Hmi.HmiWriteExecutionContract.RejectedEvidenceMessage,
+                };
+            }
+            try
+            {
+                Library.LibraryWritePayloadContract.ValidateEnvelopeOutcome(document.RootElement);
+            }
+            catch (JsonException)
+            {
+                return new WorkerResponse
+                {
+                    Success = false,
+                    FailureCategory = WorkerFailureCategories.ProtocolError,
+                    Error = "The worker library outcome did not match its declared contract. Inspect current state before retrying."
                 };
             }
             response = JsonSerializer.Deserialize<WorkerResponse>(responseLine, WorkerJson.Envelope);

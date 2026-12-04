@@ -1,4 +1,5 @@
 using System.Diagnostics;
+using TiaMcpServer.Tests.TestSupport;
 using Xunit;
 
 namespace TiaMcpServer.Tests.Diagnostics;
@@ -9,7 +10,7 @@ namespace TiaMcpServer.Tests.Diagnostics;
 /// </summary>
 public class CoverageThresholdScriptTests
 {
-    [Theory]
+    [RequiresPwshTheory("coverage threshold script")]
     [InlineData("0.79", 1)]
     [InlineData("0.80", 0)]
     [InlineData("0.81", 0)]
@@ -28,7 +29,7 @@ public class CoverageThresholdScriptTests
         }
     }
 
-    [Fact]
+    [RequiresPwshFact("coverage threshold script")]
     public void MissingFile_Fails()
     {
         var missingCoveragePath = Path.Combine(Path.GetTempPath(), $"coverage-missing-{Guid.NewGuid():N}.xml");
@@ -38,7 +39,7 @@ public class CoverageThresholdScriptTests
         Assert.NotEqual(0, result.ExitCode);
     }
 
-    [Fact]
+    [RequiresPwshFact("coverage threshold script")]
     public void MissingLineRate_Fails()
     {
         const string xmlWithoutLineRate = "<coverage><packages /></coverage>";
@@ -56,7 +57,7 @@ public class CoverageThresholdScriptTests
         }
     }
 
-    [Fact]
+    [RequiresPwshFact("coverage threshold script")]
     public void MalformedXml_Fails()
     {
         const string malformedXml = "<coverage line-rate=\"0.9\" <<not-well-formed>>";
@@ -89,7 +90,7 @@ public class CoverageThresholdScriptTests
 
     private static ScriptResult RunScript(string coveragePath, string minimumLineRate)
     {
-        var scriptPath = Path.Combine(GetRepositoryRoot(), "scripts", "verify-coverage-threshold.ps1");
+        var scriptPath = Path.Combine(RepositoryFiles.Root, "scripts", "verify-coverage-threshold.ps1");
 
         var startInfo = new ProcessStartInfo
         {
@@ -115,16 +116,6 @@ public class CoverageThresholdScriptTests
         process.WaitForExit();
 
         return new ScriptResult(process.ExitCode, standardOutput, standardError);
-    }
-
-    private static string GetRepositoryRoot()
-    {
-        return Path.GetFullPath(Path.Combine(
-            AppContext.BaseDirectory,
-            "..",
-            "..",
-            "..",
-            ".."));
     }
 
     private sealed record ScriptResult(int ExitCode, string StandardOutput, string StandardError);

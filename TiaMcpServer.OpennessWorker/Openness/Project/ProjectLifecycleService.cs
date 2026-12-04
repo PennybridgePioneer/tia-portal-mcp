@@ -1,3 +1,4 @@
+using TiaMcpServer.Contracts.Paths;
 using Siemens.Engineering;
 using TiaMcpServer.Contracts.Project;
 using TiaMcpServer.Contracts.Safety;
@@ -12,8 +13,8 @@ public static partial class ProjectLifecycleService
 {
     /// <summary>
     /// Pure read: never opens, closes, or switches a project. Reuses
-    /// <see cref="ProjectOpenPolicy"/> - the same decision engine every other read-only worker
-    /// operation already uses via <c>Program.EnsureRequestedProjectOpen</c> - so "a read must
+    /// <see cref="ProjectOpenGate"/> - the same gate every other read-only worker
+    /// operation already uses - so "a read must
     /// never silently attach a different project" is enforced identically everywhere instead of
     /// this method re-deriving its own rule.
     /// </summary>
@@ -56,13 +57,8 @@ public static partial class ProjectLifecycleService
     {
         session.EnsureConnected(requestedProjectPath);
 
-        var currentPath = session.CurrentProjectPath;
-        if (ProjectOpenPolicy.Decide(currentPath, requestedProjectPath) == ProjectOpenDecision.Refuse)
-        {
-            throw new WorkerOperationException(
-                WorkerFailureCategories.BindingConflict,
-                ProjectOpenPolicy.RefusalMessage(currentPath!, requestedProjectPath!, mode));
-        }
+        ProjectOpenGate.Require(session.CurrentProjectPath, requestedProjectPath, mode,
+            allowRequestedNotOpen: true, allowNoProject: true);
 
         return session.ActiveContext;
     }
@@ -208,7 +204,7 @@ public static partial class ProjectLifecycleService
         RequireAbsoluteDirectory(targetDirectory, "TargetDirectory", mustExist: true);
         RequireName(targetName, "TargetName");
 
-        var copyDirectory = Path.Combine(targetDirectory, targetName);
+        var copyDirectory = WindowsPath.Combine(targetDirectory, targetName);
         ValidateExpectedImmediatelyBeforeMutation(session, expectedSessionIdentity);
         project.SaveAs(new DirectoryInfo(copyDirectory));
 
@@ -252,7 +248,7 @@ public static partial class ProjectLifecycleService
     }
 
     private static bool ProjectPathsEqual(string left, string right)
-        => string.Equals(Path.GetFullPath(left), Path.GetFullPath(right), StringComparison.OrdinalIgnoreCase);
+        => string.Equals(WindowsPath.GetFullPath(left), WindowsPath.GetFullPath(right), StringComparison.OrdinalIgnoreCase);
 
     /// <summary>
     /// Rejects before any Siemens-touching call (mirrors the save_project_as rebind=false defense
@@ -265,7 +261,7 @@ public static partial class ProjectLifecycleService
     /// </summary>
     private static void RequireArchiveDirectoryOutsideProjectFolder(Project project, string archiveDirectory)
     {
-        var projectFilePath = project.Path?.FullName;
+        var projectFilePath = WindowsPath.FullNameOf(project.Path);
         if (string.IsNullOrWhiteSpace(projectFilePath)
             || !ArchiveDirectoryGuard.IsWithinProjectFolder(archiveDirectory, projectFilePath!))
         {
@@ -365,15 +361,8 @@ public static partial class ProjectLifecycleService
     {
         session.EnsureConnected(projectPath);
 
-        switch (ProjectOpenPolicy.Decide(session.CurrentProjectPath, projectPath))
-        {
-            case ProjectOpenDecision.RequestedNotOpen:
-                throw new WorkerOperationException(WorkerFailureCategories.AccessDenied,
-                    ProjectOpenPolicy.NotOpenMessage(projectPath!, McpAccessMode.ReadWrite));
-            case ProjectOpenDecision.Refuse:
-                throw new WorkerOperationException(WorkerFailureCategories.BindingConflict,
-                    ProjectOpenPolicy.RefusalMessage(session.CurrentProjectPath!, projectPath!, McpAccessMode.ReadWrite));
-        }
+        ProjectOpenGate.Require(session.CurrentProjectPath, projectPath, session.AccessMode,
+            allowRequestedNotOpen: false, allowNoProject: true);
     }
 
     private static void ValidateExpectedImmediatelyBeforeMutation(
@@ -408,7 +397,7 @@ public static partial class ProjectLifecycleService
         {
             IsOpen = true,
             Name = Read(() => project.Name),
-            Path = project.Path?.FullName,
+            Path = WindowsPath.FullNameOf(project.Path),
             Version = Read(() => project.Version),
             Author = Read(() => project.Author),
             IsModified = ReadNullable(() => project.IsModified),

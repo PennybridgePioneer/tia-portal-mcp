@@ -1,6 +1,5 @@
-using TiaMcpServer.Contracts.Worker;
+using TiaMcpServer.Contracts.Block;
 using TiaMcpServer.OpennessWorker.Openness.Block;
-using TiaMcpServer.OpennessWorker.Worker;
 using Xunit;
 
 namespace TiaMcpServer.Tests.Block;

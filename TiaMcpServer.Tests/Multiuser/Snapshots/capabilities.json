@@ -57,6 +57,10 @@
       "applicability": "projectContent"
     },
     {
+      "operation": "library_read",
+      "applicability": "projectContent"
+    },
+    {
       "operation": "plc_write",
       "applicability": "projectContent"
     },
@@ -66,6 +70,10 @@
     },
     {
       "operation": "hmi_write",
+      "applicability": "projectContent"
+    },
+    {
+      "operation": "library_write",
       "applicability": "projectContent"
     },
     {
@@ -114,6 +122,10 @@
     },
     {
       "operation": "update_block_logic",
+      "applicability": "projectContent"
+    },
+    {
+      "operation": "patch_block_logic",
       "applicability": "projectContent"
     },
     {
@@ -210,6 +222,14 @@
     },
     {
       "operation": "vci_write",
+      "applicability": "standaloneOnly"
+    },
+    {
+      "operation": "library_project_read",
+      "applicability": "standaloneOnly"
+    },
+    {
+      "operation": "library_project_write",
       "applicability": "standaloneOnly"
     }
   ],
@@ -271,6 +291,10 @@
       "applicability": "projectContent"
     },
     {
+      "operation": "library_read",
+      "applicability": "projectContent"
+    },
+    {
       "operation": "plc_write",
       "applicability": "projectContent"
     },
@@ -280,6 +304,10 @@
     },
     {
       "operation": "hmi_write",
+      "applicability": "projectContent"
+    },
+    {
+      "operation": "library_write",
       "applicability": "projectContent"
     },
     {
@@ -328,6 +356,10 @@
     },
     {
       "operation": "update_block_logic",
+      "applicability": "projectContent"
+    },
+    {
+      "operation": "patch_block_logic",
       "applicability": "projectContent"
     },
     {
@@ -424,6 +456,14 @@
     },
     {
       "operation": "vci_write",
+      "applicability": "standaloneOnly"
+    },
+    {
+      "operation": "library_project_read",
+      "applicability": "standaloneOnly"
+    },
+    {
+      "operation": "library_project_write",
       "applicability": "standaloneOnly"
     }
   ],
@@ -485,6 +525,10 @@
       "applicability": "notYetDelivered"
     },
     {
+      "operation": "library_read",
+      "applicability": "notYetDelivered"
+    },
+    {
       "operation": "plc_write",
       "applicability": "notYetDelivered"
     },
@@ -494,6 +538,10 @@
     },
     {
       "operation": "hmi_write",
+      "applicability": "notYetDelivered"
+    },
+    {
+      "operation": "library_write",
       "applicability": "notYetDelivered"
     },
     {
@@ -542,6 +590,10 @@
     },
     {
       "operation": "update_block_logic",
+      "applicability": "notYetDelivered"
+    },
+    {
+      "operation": "patch_block_logic",
       "applicability": "notYetDelivered"
     },
     {
@@ -638,6 +690,14 @@
     },
     {
       "operation": "vci_write",
+      "applicability": "standaloneOnly"
+    },
+    {
+      "operation": "library_project_read",
+      "applicability": "standaloneOnly"
+    },
+    {
+      "operation": "library_project_write",
       "applicability": "standaloneOnly"
     }
   ]

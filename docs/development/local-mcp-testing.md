@@ -31,8 +31,8 @@ npx -y @modelcontextprotocol/inspector dotnet .\TiaMcpServer\bin\Debug\net10.0\T
 In the Inspector UI:
 
 - Open the Tools tab.
-- Click `List Tools` and verify 19 tools in read-write/full or 8 in read-only. Full adds no tools; lifecycle works in both writable modes.
-- Call `bind_project` to select the already-open fixture. With multiple projects use its advertised path; switching requires `forceRebind:true`. Reattachment may show TIA's Openness access dialog, which a human must answer. Ordinary reads never bind, switch or open. Do this first (or start with a verified `--project`): every content tool acts on the bound project only and returns `binding_conflict` while unbound.
+- Click `List Tools` and verify 21 tools in read-write/full or 9 in read-only. Full adds no tools; lifecycle works in both writable modes.
+- Call `bind_project` to select the already-open fixture. With multiple projects use its advertised path; switching requires `forceRebind:true`. Reattachment may show TIA's Openness access dialog, which a human must answer. Ordinary reads never bind, switch or open. Do this first (or start with a verified `--project`): every content tool is gated on the verified binding and may also read Portal-scope global libraries of the bound Portal and returns `binding_conflict` while unbound.
 - Then start with the standalone `get_project_status` and `browse_project_tree` tools.
 - In read-write or full mode, call standalone `compile_check` for PLC or block compilation.
 - Then call `plc_read` with an `operations` array whose items use `list_tag_tables`, `get_block_content`, or `get_type_content`, and `read_cross_references` with a `target` copied from `browse_project_tree` output.
@@ -220,7 +220,8 @@ guards, requiring `accept` plus boolean `confirm:true`. Unsupported clients, dec
 timeout, or transport failure deny mutation. Full applies under policy without server elicitation.
 Block guards stop mutation in every mode, and dry runs never prompt. Confirm that all six tools
 expose `dryRun` and structured outputs with no agent confirmation array or public `confirm`
-or token argument; no tool accepts token inputs. Audit v2 records `user`, `policy`, or `none`.
+or token argument; no tool accepts token inputs. Audit v2 records `client`, `policy`, or `none`;
+`client` is protocol provenance and does not prove a person saw the form.
 
 Read the lifecycle `result` and `verification` as typed outcomes. A mutation or verification
 attempt that fails has `success:false`, `error:null`, and `isError:false`, with failure evidence
@@ -261,3 +262,5 @@ from UI-assisted completion. Operator-owned endpoint stop/start and project-only
 their exact authorization. Never save/commit/generic-close a local session, auto-clean up, or
 replay an uncertain opener. Full-offline/headless/race rows remain unexecuted; baseline read-only
 and general lifecycle retesting were expressly excluded for this run.
+
+For server-side write timing against a disposable project, see [Measuring write timing](measuring-write-timing.md).

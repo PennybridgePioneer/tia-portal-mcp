@@ -3,9 +3,9 @@ using System.Numerics;
 using System.Text.Json;
 using TiaMcpServer.Contracts.Hmi;
 using TiaMcpServer.Contracts.Safety;
+using TiaMcpServer.Contracts.Shared;
 using TiaMcpServer.Contracts.Worker;
 using TiaMcpServer.OperationBatches;
-using TiaMcpServer.Safety.Pipeline;
 
 namespace TiaMcpServer.Hmi;
 
@@ -90,9 +90,7 @@ public static class HmiWriteCatalog
             if (r.Operation is "create_tag" or "update_tag")
             {
                 if (r.Connection is not null && r.PlcTag is null) Error("'connection' requires 'plcTag'.");
-                if (r.DataType is not null && r.PlcTag is not null) Error("'dataType' cannot accompany 'plcTag'.");
-                if (r.Operation == "create_tag" && (r.PlcTag is not null ? r.Connection is null : r.DataType is null))
-                    Error("Create requires connection plus plcTag, or dataType.");
+                if (r.Operation == "create_tag" && r.PlcTag is null && r.DataType is null) Error("Create requires plcTag or dataType.");
             }
             if (r.AlarmKind is not null && r.AlarmKind is not ("discrete" or "analog")) Error("'alarmKind' must be discrete or analog.");
             if (r.AlarmKind == "analog")
@@ -118,9 +116,9 @@ public static class HmiWriteCatalog
                 var cultures = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
                 foreach (var text in texts)
                 {
-                    if (text is null || text.Text is null || !ValidCulture(text.Culture))
+                    if (text is null || text.Text is null || CultureNameRules.CanonicalName(text.Culture) is not { } culture)
                     { Error($"'{name}' requires culture and text."); continue; }
-                    if (!cultures.Add(CultureInfo.GetCultureInfo(text.Culture).Name)) Error($"'{name}' contains duplicate culture.");
+                    if (!cultures.Add(culture)) Error($"'{name}' contains duplicate culture.");
                     if (text.Text.StartsWith("<body", StringComparison.OrdinalIgnoreCase)) Error("Send plain text; the server adds markup.");
                     if (name == "eventText" && text.Text.IndexOfAny(['\r', '\n']) >= 0) Error("'eventText' cannot contain line breaks.");
                 }
@@ -134,13 +132,6 @@ public static class HmiWriteCatalog
     private static bool ValidName(string name) =>
         !string.IsNullOrWhiteSpace(name) && name == name.Trim() && !name.Any(c => char.IsControl(c) || c is '.' or '"');
 
-    private static bool ValidCulture(string? culture)
-    {
-        if (string.IsNullOrWhiteSpace(culture)) return false;
-        try { return CultureInfo.GetCultureInfo(culture).Name.Length != 0; }
-        catch (CultureNotFoundException) { return false; }
-    }
-
     private static bool TryNumber(JsonElement number, out double value)
     {
         value = 0;
@@ -152,6 +143,10 @@ public static class HmiWriteCatalog
             && !OperationPolicyCatalog.IsAllowed(mode, HmiOperationCatalog.WorkerMethod(r.Operation)))
             .Select(r => $"Operation '{r.Operation}' (operationId '{r.OperationId}') is not permitted in {McpAccessModeNames.ToName(mode)} mode.").ToArray();
 
+    internal static bool IsTargetOnlyUpdate(HmiWriteOperationRequest item)
+        => item.Operation is "update_tag" or "update_alarm"
+            && !Fields.Any(field => Specs[item.Operation].Optional.Contains(field.Name) && field.Get(item) is not null);
+
     public static string WrapEventText(string plain) => "<body><p>" + plain.Replace("&", "&amp;").Replace("<", "&lt;").Replace(">", "&gt;") + "</p></body>";
 
     internal static string? NormalizePlcTag(string? value)
@@ -162,11 +157,11 @@ public static class HmiWriteCatalog
             ? value[1..end] + value[(end + 1)..] : value;
     }
 
-    public static HmiWriteRequestInfo ToWorkerRequest(HmiWriteOperationRequest r, string resolvedHmiName)
+    public static HmiWriteRequestInfo ToWorkerRequest(HmiWriteOperationRequest r)
     {
         var result = new HmiWriteRequestInfo
         {
-            HmiName = resolvedHmiName,
+            HmiName = r.HmiName,
             TableName = r.TableName,
             GroupPath = r.GroupPath,
             TagName = r.TagName,

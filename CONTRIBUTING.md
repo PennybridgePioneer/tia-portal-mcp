@@ -6,9 +6,11 @@ reference, [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the design, and the
 
 ## Before you start
 
-This project is Windows-only and requires a stable .NET 10 SDK, `10.0.400` or newer within the
+The product is Windows-only and requires a stable .NET 10 SDK, `10.0.400` or newer within the
 .NET 10 feature bands. `global.json` pins that version and excludes prerelease SDKs; see
-[building from source](docs/development/building.md) for details.
+[building from source](docs/development/building.md) for details. Building the solution with
+reference stubs and running the default test suite also work on Linux and macOS; see
+[Build and test on Linux or macOS](docs/development/building.md#build-and-test-on-linux-or-macos).
 
 ### Stub vs. real TIA Portal
 
@@ -70,12 +72,14 @@ Inspector test loop, see [docs/development/local-mcp-testing.md](docs/developmen
 ### Documentation
 
 Documents under `docs/` are grouped by audience: `guides/` for people using the server,
-`development/` for people building it, `roadmap/` for direction. `docs/superpowers/` is historical
-process material and is not current documentation.
+`development/` for people building it, `roadmap/` for direction. `docs/superpowers/` holds the live-verification reports; its `plans/`, `specs/` and
+`evidence/` directories are a per-PR working area, deleted before merge (see `AGENTS.md`).
+Decisions live in `docs/adr/`.
 
-**A new document under `docs/` is not complete until it is listed in
-[docs/README.md](docs/README.md).** That index is the only thing keeping the tree navigable — an
-unlisted document is one nobody will find.
+**A new document under `docs/` is not complete until it is reachable from
+[docs/README.md](docs/README.md), directly or through the index of its directory
+(`scripts/verify-docs.py` checks this in CI).** Those indexes are the only thing keeping the tree
+navigable.
 
 `README.md` is also the NuGet package readme, where relative links do not resolve. Every
 cross-document link in `README.md` must be an absolute

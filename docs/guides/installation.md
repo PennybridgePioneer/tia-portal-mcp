@@ -88,7 +88,7 @@ path when one was supplied, or a sole candidate when there is genuinely only one
 Portals/projects fail with `target_ambiguous` before Attach or mutation. A later path, PID, worker, or
 project-generation mismatch fails with `binding_conflict` and invalidates the binding; call
 `bind_project` with `forceRebind=true` for an already-open project, or start a new MCP session. `get_project_status`
-is read-only, takes no arguments and is non-binding: do not use it to switch projects. Content tools act on the bound project only; with no verified binding (a configured `--project` is grounded by status first) they fail closed with `binding_conflict`; call `bind_project` first. Use `bind_project` for adopting or
+is read-only, takes no arguments and is non-binding: do not use it to switch projects. Content tools are gated on the verified binding and may also read Portal-scope global libraries of the bound Portal; with no verified binding (a configured `--project` is grounded by status first) they fail closed with `binding_conflict`; call `bind_project` first. Use `bind_project` for adopting or
 switching to an already-open project; use `open_project` only for opening one.
 
 Call `bind_project` without a path to adopt the sole open project or receive the candidate list;
@@ -121,6 +121,10 @@ Options:
 - `--json` - emit a single JSON document to stdout.
 - `--verbose` - include diagnostic evidence for each check.
 - `--project` - validate the exact absolute path of an existing `.ap21` project without opening or attaching to TIA Portal.
+
+Doctor reports the resolved access mode and its source: `Access mode: READ-ONLY (default)`
+in text, or adjacent `accessMode` and `accessModeSource` members in JSON. Source values are
+`default`, `option`, and `environment`, with the same precedence as server startup.
 
 Project-selection diagnostics are access-mode aware:
 
@@ -188,12 +192,13 @@ Exit codes: `0` (success), `1` (general failure), `2` (invalid arguments), `3` (
 
 The server supports three access modes, enforced at discovery, host dispatch, and worker dispatch:
 
-- **read-only** - eight tools: seven observation tools plus `bind_project`; no compile, edits, or
+- **read-only** (server startup default) - nine tools: eight observation tools plus `bind_project`; no compile, edits, or
   lifecycle.
-- **read-write** (server startup default) - nineteen tools: the read-only surface plus
-  `compile_check`, `network_write`, `plc_write`, `hmi_write`, `vci_write`, and all six lifecycle tools. Every actual lifecycle
-  call requires one confirmation form; the four domain write tools never prompt.
-- **full** - the same nineteen tools and operations; lifecycle runs without server elicitation.
+- **read-write** - twenty-one tools: the read-only surface plus
+  `compile_check`, `network_write`, `plc_write`, `hmi_write`, `vci_write`, `library_write`, and all six lifecycle tools. Every actual project lifecycle
+  call requires one confirmation form; the four data write tools never prompt, and `library_write` prompts only for a call
+  that contains a global-library lifecycle operation.
+- **full** - the same twenty-one tools and operations; lifecycle runs without server elicitation.
   Unknown operations remain denied.
 
 **Migration:** read-write clients can save, close, and use all lifecycle tools with confirmation.
@@ -219,11 +224,20 @@ $env:TIA_MCP_ACCESS_MODE = 'read-only'
 tia-mcp
 ```
 
-Configuration precedence: CLI argument > environment variable > default (read-write).
+Configuration precedence: CLI argument > environment variable > default (read-only).
+
+**Breaking change:** manual configurations that omit the mode now expose only the read-only
+tools. Add `--access-mode read-write` or `--access-mode full`, or set `TIA_MCP_ACCESS_MODE`
+to the corresponding value, to enable edits, compilation and lifecycle. Installed configurations
+already include an explicit mode and keep their existing permissions.
+
+Startup stderr reports the source, for example `TIA MCP access mode: READ-ONLY (default)`.
+The suffix is `(option)` for any access-mode CLI form and `(environment)` for the environment
+variable. Only the default case also prints a hint explaining how to enable edits.
 
 The mode is resolved once at startup and cannot be changed during the process lifetime. There is no MCP tool that changes the access mode at runtime.
 
-In read-only mode, the server exposes exactly eight MCP tools:
+In read-only mode, the server exposes exactly nine MCP tools:
 
 - `bind_project` — adopt or switch to an already-open project without project mutation.
 - `get_project_status` — read active project metadata without opening or switching projects.
@@ -233,14 +247,15 @@ In read-only mode, the server exposes exactly eight MCP tools:
 - `network_read` — run dedicated network reads in a batch.
 - `hmi_read` — run read-only WinCC Unified HMI reads in a batch.
 - `vci_read` — inspect standalone VCI workspaces, mappings and supported formats.
+- `library_read` — read global libraries of the bound Portal and the bound project's own library.
 
 The following operations are **not available** in read-only mode:
 
 - `compile_check` (invokes the Siemens compilation API)
 - All project lifecycle operations (`open_project`, `create_project`, `save_project`, `save_project_as`, `archive_project`, `close_project`)
-- All data mutations (`plc_write`, `network_write`, `hmi_write` and `vci_write`)
+- All data mutations (`plc_write`, `network_write`, `hmi_write`, `vci_write` and `library_write`)
 
-In read-only mode, the server operates only on an already-open project. It never opens, creates, saves or closes a project. Explicit `bind_project` can switch the selected session; ordinary reads cannot. Content tools act on the bound project only and fail closed with `binding_conflict` when unbound. Project-tree cursors reject binding changes with `cursor_binding_mismatch`, even after switching back to the original path.
+In read-only mode, the server operates only on an already-open project. It never opens, creates, saves or closes a project. Explicit `bind_project` can switch the selected session; ordinary reads cannot. Content tools are gated on the verified binding and may also read Portal-scope global libraries of the bound Portal; they fail closed with `binding_conflict` when unbound. Project-tree cursors reject binding changes with `cursor_binding_mismatch`, even after switching back to the original path.
 
 Read-only mode is a security boundary enforced at three layers:
 
@@ -277,8 +292,10 @@ cancel, timeout, or transport failure denies with `access_denied`. Full uses pol
 without server elicitation. Block guards stop a call in every mode, and `dryRun:true` never elicits.
 Lifecycle accepts `dryRun` with its operation inputs; the former agent confirmation array is removed.
 After accepted elicitation the server resolves fresh state under the same binding lease before
-dispatch. Audit v2 records confirmation by `user`, `policy`, or `none`; acknowledge guard satisfaction
-is `user`, `policy`, or null. `plc_write` and `network_write` use guarded writes without server
+dispatch. Audit v2 records confirmation by `client`, `policy`, or `none`; outcomes distinguish
+explicit `declined` from `unconfirmed` client acceptance. Acknowledge guard satisfaction is `client`,
+`policy`, or null. `client` records only the protocol response and does not prove that a person saw
+the form. `plc_write` and `network_write` use guarded writes without server
 elicitation: preview with `dryRun:true`; omitted `dryRun` executes. No tool uses safety tokens.
 
 An elicitation client's accepted response does not prove that a person saw a dialog. Keep

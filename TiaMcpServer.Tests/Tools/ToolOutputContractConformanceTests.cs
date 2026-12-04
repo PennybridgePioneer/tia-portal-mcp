@@ -36,6 +36,10 @@ public sealed class ToolOutputContractConformanceTests
 
     private static readonly IReadOnlyDictionary<string, ToolProbe> StructuredToolProbes = new[]
     {
+        new ToolProbe("library_write", "rejected", true, null,
+            new Dictionary<string, object?> { ["operations"] = Array.Empty<object>() }),
+        new ToolProbe("library_write", "previewed", false, "library-write-roundtrip",
+            new Dictionary<string, object?> { ["operations"] = new[] { new { operationId = "folder", operation = "create_folder", scope = "global", libraryName = "Fixture", folderKind = "masterCopies", folderPath = Array.Empty<string>(), name = "Folder" } }, ["dryRun"] = true }),
         new ToolProbe("bind_project", "succeeded", false, null, new()),
         new ToolProbe("bind_project", "rejected", true, null,
             new Dictionary<string, object?> { ["projectPath"] = "relative.ap21" }),
@@ -103,6 +107,10 @@ public sealed class ToolOutputContractConformanceTests
             new Dictionary<string, object?> { ["operations"] = Array.Empty<object>() }),
         new ToolProbe("vci_read", "succeeded", false, "vci-read-roundtrip",
             new Dictionary<string, object?> { ["operations"] = new[] { new { operationId = "w", operation = "list_workspaces" } } }),
+        new ToolProbe("library_read", "rejected", true, null,
+            new Dictionary<string, object?> { ["operations"] = Array.Empty<object>() }),
+        new ToolProbe("library_read", "succeeded", false, "library-read-roundtrip",
+            new Dictionary<string, object?> { ["operations"] = new[] { new { operationId = "g", operation = "list_global_libraries" } } }),
         new ToolProbe(
             "plc_read",
             "rejected",
@@ -251,6 +259,35 @@ public sealed class ToolOutputContractConformanceTests
                     },
                 },
             }),
+        new ToolProbe("plc_write", "patchPreviewed", false, "plc-write-roundtrip",
+            new Dictionary<string, object?>
+            {
+                ["dryRun"] = true,
+                ["operations"] = new[] { new
+                {
+                    operationId = "patch", operation = "patch_block_logic", blockPath = "PLC_2/Main",
+                    expectedContentHash = TiaMcpServer.Contracts.Shared.ContentHashRules.Compute("xml", "<Content of=\"PLC_2/Blocks/Main\" format=\"xml\"/>"),
+                    edits = new[] { new { oldText = "format=\"xml\"", newText = "format=\"patched\"" } },
+                } },
+            }),
+        new ToolProbe("plc_write", "sharedSucceeded", false, "plc-write-roundtrip",
+            new Dictionary<string, object?>
+            {
+                ["operations"] = new[]
+                {
+                    SourceUpdate("first", "Station_1/Main", "PLC_1/Blocks/Main"),
+                    SourceUpdate("second", "Station_1/Blocks/Motors/FB_Motor", "PLC_1/Blocks/Motors/FB_Motor"),
+                },
+            }),
+        new ToolProbe("plc_write", "sharedRejected", true, null,
+            new Dictionary<string, object?>
+            {
+                ["operations"] = new[]
+                {
+                    SourceUpdate("first", "Station_1/Main", "PLC_1/Blocks/Main", "invalid"),
+                    SourceUpdate("second", "Station_1/Blocks/Motors/FB_Motor", "PLC_1/Blocks/Motors/FB_Motor"),
+                },
+            }),
         new ToolProbe(
             "browse_project_tree",
             "rejected",
@@ -361,6 +398,7 @@ public sealed class ToolOutputContractConformanceTests
             "network_read/succeeded" => "network-roundtrip",
             "plc_read/succeeded" => "plc-read-roundtrip",
             "vci_read/succeeded" => "vci-read-roundtrip",
+            "library_read/succeeded" => "library-read-roundtrip",
             "hmi_read/succeeded" => "hmi-read-roundtrip",
             "plc_write/previewed" => "plc-write-roundtrip",
             "read_cross_references/succeeded" => "xref-roundtrip",
@@ -377,7 +415,7 @@ public sealed class ToolOutputContractConformanceTests
             _ => null
         };
         using var uiOpen = probe.Name is "get_project_status/succeeded" or "get_project_status/malformed" or
-            "get_project_status/omitted" or "network_read/succeeded" or "plc_read/succeeded" or "vci_read/succeeded" or "hmi_read/succeeded" or
+            "get_project_status/omitted" or "network_read/succeeded" or "plc_read/succeeded" or "vci_read/succeeded" or "library_read/succeeded" or "hmi_read/succeeded" or
             "read_cross_references/succeeded" or "read_cross_references/omittedSources" or
             "browse_project_tree/succeeded"
             ? FakeWorkerUiOpenProject.ForWorkerRelativePath(sourcePath!)
@@ -411,6 +449,15 @@ public sealed class ToolOutputContractConformanceTests
                     Assert.Equal(2, document.GetProperty("result").GetProperty("value").GetProperty("portals").GetArrayLength());
             }
         }
+        if (probe.Tool is "network_write" or "hmi_write")
+            Assert.Equal("3.0", result.StructuredContent!.Value.GetProperty("contractVersion").GetString());
+        if (probe.Tool is "vci_write" or "library_write")
+            Assert.Equal("2.0", result.StructuredContent!.Value.GetProperty("contractVersion").GetString());
+        if (probe.Name == "library_write/previewed")
+        {
+            Assert.True(result.StructuredContent!.Value.GetProperty("success").GetBoolean(), TextOf(result));
+            Assert.Equal("preview", result.StructuredContent.Value.GetProperty("phase").GetString());
+        }
         if (probe.Tool == "network_read")
         {
             var document = result.StructuredContent!.Value;
@@ -421,7 +468,7 @@ public sealed class ToolOutputContractConformanceTests
                 Assert.Equal(System.Text.Json.JsonValueKind.Null, document.GetProperty("batch").ValueKind);
             }
         }
-        if (probe.Tool is "plc_read" or "vci_read")
+        if (probe.Tool is "plc_read" or "vci_read" or "library_read")
         {
             var document = result.StructuredContent!.Value;
             Assert.Equal("1.0", document.GetProperty("contractVersion").GetString());
@@ -450,14 +497,36 @@ public sealed class ToolOutputContractConformanceTests
         {
             var document = result.StructuredContent!.Value;
             Assert.Equal("plc_write", document.GetProperty("tool").GetString());
-            Assert.Equal("1.0", document.GetProperty("contractVersion").GetString());
+            Assert.Equal("3.0", document.GetProperty("contractVersion").GetString());
             Assert.Equal(System.Text.Json.JsonValueKind.Array, document.GetProperty("warnings").ValueKind);
-            Assert.Equal(System.Text.Json.JsonValueKind.Null, document.GetProperty("batch").ValueKind);
-            Assert.Equal(probe.ExpectIsError ? "error" : "preview", document.GetProperty("phase").GetString());
-            if (!probe.ExpectIsError)
+            var shared = probe.Case is "sharedSucceeded" or "sharedRejected";
+            Assert.Equal(shared ? "shared-per-plc" : "per-operation", document.GetProperty("compilationMode").GetString());
+            if (probe.Case == "sharedSucceeded")
             {
-                Assert.True(document.GetProperty("success").GetBoolean());
-                Assert.Equal("table", document.GetProperty("effects")[1].GetProperty("effect").GetProperty("dependsOn").GetString());
+                Assert.Equal("applied", document.GetProperty("phase").GetString());
+                Assert.True(document.GetProperty("success").GetBoolean(), TextOf(result));
+                var compilation = Assert.Single(document.GetProperty("sharedCompilations").EnumerateArray());
+                Assert.Equal("Station_1", compilation.GetProperty("plcName").GetString());
+                Assert.Equal("succeeded", compilation.GetProperty("stage").GetString());
+                Assert.Equal(new[] { "first", "second" }, compilation.GetProperty("operationIds").EnumerateArray().Select(id => id.GetString()));
+                Assert.All(document.GetProperty("batch").GetProperty("operations").EnumerateArray(), item =>
+                    Assert.Equal("deferred", item.GetProperty("result").GetProperty("importOutcome").GetProperty("compileStage").GetString()));
+            }
+            else
+            {
+                Assert.Equal(System.Text.Json.JsonValueKind.Null, document.GetProperty("batch").ValueKind);
+                Assert.Equal(System.Text.Json.JsonValueKind.Null, document.GetProperty("sharedCompilations").ValueKind);
+                Assert.Equal(probe.ExpectIsError ? "error" : "preview", document.GetProperty("phase").GetString());
+                if (!probe.ExpectIsError)
+                {
+                    Assert.True(document.GetProperty("success").GetBoolean());
+                    if (probe.Case == "patchPreviewed")
+                        Assert.Equal("patch_block_logic", document.GetProperty("effects")[0].GetProperty("effect").GetProperty("operation").GetString());
+                    else
+                        Assert.Equal("table", document.GetProperty("effects")[1].GetProperty("effect").GetProperty("dependsOn").GetString());
+                }
+                else if (shared)
+                    Assert.Equal("validation_error", document.GetProperty("error").GetProperty("category").GetString());
             }
         }
         if (probe.Tool == "read_cross_references")
@@ -546,6 +615,8 @@ public sealed class ToolOutputContractConformanceTests
     [InlineData("hmi_read", "operations")]
     [InlineData("hmi_write", "operations")]
     [InlineData("vci_read", "operations")]
+    [InlineData("library_read", "operations")]
+    [InlineData("library_write", "operations")]
     [InlineData("vci_write", "operations")]
     [InlineData("open_project", "projectPath")]
     [InlineData("create_project", "projectDirectory")]
@@ -594,6 +665,7 @@ public sealed class ToolOutputContractConformanceTests
             ("network_read", Operations(new { operationId = "hardware", operation = "read_hardware_config" })),
             ("hmi_read", Operations(new { operationId = "devices", operation = "list_hmi_devices" })),
             ("vci_read", Operations(new { operationId = "w", operation = "list_workspaces" })),
+            ("library_read", Operations(new { operationId = "g", operation = "list_global_libraries" })),
             ("browse_project_tree", new Dictionary<string, object?>()),
             ("read_cross_references", new Dictionary<string, object?> { ["target"] = XrefTarget }),
         };
@@ -609,7 +681,7 @@ public sealed class ToolOutputContractConformanceTests
             var error = document.GetProperty(tool == "browse_project_tree" ? "failure" : "error");
             Assert.Equal("binding_conflict", error.GetProperty("category").GetString());
             Assert.Equal(TiaMcpServer.Contracts.Project.ProjectSessionBinding.BindFirstMessage, error.GetProperty("message").GetString());
-            if (tool is "plc_read" or "network_read" or "hmi_read" or "vci_read")
+            if (tool is "plc_read" or "network_read" or "hmi_read" or "vci_read" or "library_read")
                 Assert.Equal(System.Text.Json.JsonValueKind.Null, document.GetProperty("batch").ValueKind);
         }
 
@@ -634,7 +706,7 @@ public sealed class ToolOutputContractConformanceTests
     public static TheoryData<string> RetiredItemPathTools => new()
     {
         "plc_read", "plc_write", "network_read", "network_write",
-        "hmi_read", "hmi_write", "vci_read", "vci_write",
+        "hmi_read", "hmi_write", "vci_read", "vci_write", "library_read", "library_write",
     };
 
     [Theory]
@@ -650,6 +722,8 @@ public sealed class ToolOutputContractConformanceTests
             "hmi_read" => ("hmi-read-roundtrip", new { operationId = "devices", operation = "list_hmi_devices", projectPath = "hmi-read-roundtrip" }),
             "hmi_write" => ("hmi-write-roundtrip", new { operationId = "table", operation = "create_tag_table", tableName = "T", projectPath = "hmi-write-roundtrip" }),
             "vci_read" => ("vci-read-roundtrip", new { operationId = "w", operation = "list_workspaces", projectPath = "vci-read-roundtrip" }),
+            "library_read" => ("library-read-roundtrip", new { operationId = "g", operation = "list_global_libraries", projectPath = "library-read-roundtrip" }),
+            "library_write" => ("library-write-roundtrip", new { operationId = "g", operation = "delete_master_copy", scope = "global", libraryName = "Fixture", name = "Copy", projectPath = "library-write-roundtrip" }),
             "vci_write" => ("vci-write-roundtrip", new { operationId = "v", operation = "export", workspaceName = "Fixture", scope = new[] { new { nodeType = "Device", name = "Fixture" } }, projectPath = "vci-write-roundtrip" }),
             _ => throw new ArgumentOutOfRangeException(nameof(tool)),
         };
@@ -722,6 +796,17 @@ public sealed class ToolOutputContractConformanceTests
         // Control: the same call without projectPath is not an argument-shape failure.
         var control = await harness.Client.CallToolAsync(tool, valid);
         Assert.DoesNotContain("unknown argument", TextOf(control), StringComparison.Ordinal);
+    }
+
+    private static object SourceUpdate(string operationId, string blockPath, string fixturePath, string? expectedContentHash = null)
+    {
+        var original = $"<Content of=\"{fixturePath}\" format=\"source\"/>";
+        return new
+        {
+            operationId, operation = "update_block_logic", blockPath, format = "source",
+            content = original + "\n// updated",
+            expectedContentHash = expectedContentHash ?? TiaMcpServer.Contracts.Shared.ContentHashRules.Compute("source", original),
+        };
     }
 
     private static Dictionary<string, object?> Operations(object item)

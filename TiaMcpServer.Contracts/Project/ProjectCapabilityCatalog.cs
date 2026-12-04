@@ -1,4 +1,5 @@
 using TiaMcpServer.Contracts.Hmi;
+using TiaMcpServer.Contracts.Library;
 using TiaMcpServer.Contracts.Vci;
 
 namespace TiaMcpServer.Contracts.Project;
@@ -25,12 +26,19 @@ public static class ProjectCapabilityCatalog
         "vci_read", "vci_write"
     };
 
+    /// <summary>Library operations that need the bound project's own library or PLC sources/destinations.</summary>
+    private static readonly string[] StandaloneLibraryOperations =
+    {
+        "library_project_read", "library_project_write"
+    };
+
     /// <summary>Reads that run against the common <c>ProjectBase</c> root of any open container.</summary>
     private static readonly string[] ProjectContentReadOperations =
     {
         "browse_project_tree", "plc_read", "network_read", "read_cross_references", "hmi_read",
         "get_block_content", "get_type_content", "list_tag_tables",
-        "read_hardware_config", "list_network_objects", "inspect_network_object"
+        "read_hardware_config", "list_network_objects", "inspect_network_object",
+        "library_read"
     };
 
     /// <summary>
@@ -39,12 +47,12 @@ public static class ProjectCapabilityCatalog
     /// </summary>
     private static readonly string[] ProjectContentOperations = new[]
     {
-        "plc_write", "network_write", "hmi_write", "compile_check", "save_project"
+        "plc_write", "network_write", "hmi_write", "library_write", "compile_check", "save_project"
     }
     .Concat(HmiWriteMethods.All)
     .Concat(new[]
     {
-        "update_block_logic", "update_type_content", "create_tag_table", "delete_tag_table",
+        "update_block_logic", "patch_block_logic", "update_type_content", "create_tag_table", "delete_tag_table",
         "create_tag", "update_tag", "delete_tag", "create_user_constant",
         "update_user_constant", "delete_user_constant", "create_block", "delete_block",
         "create_block_group", "delete_block_group",
@@ -52,12 +60,6 @@ public static class ProjectCapabilityCatalog
         "delete_subnet"
     })
     .ToArray();
-
-    /// <summary>Internal qualification probes that save or compile-and-revert; never delivered for local sessions.</summary>
-    private static readonly string[] StandaloneOnlyProbes =
-    {
-        "probe_io_system_qualification", "probe_subnet_lifecycle_mutations"
-    };
 
     private static readonly string[] NonProjectMethods =
     {
@@ -97,6 +99,9 @@ public static class ProjectCapabilityCatalog
         if (NonProjectMethods.Contains(method, StringComparer.Ordinal)) return null;
         if (method == "hmi_write" || HmiWriteMethods.All.Contains(method, StringComparer.Ordinal)) return "hmi_write";
         if (method.StartsWith("hmi_", StringComparison.Ordinal) && method != "hmi_read") return "hmi_read";
+        if (LibraryReadMethods.ProjectLibraryReads.Contains(method, StringComparer.Ordinal)) return "library_project_read";
+        if (LibraryReadMethods.GlobalLibraryReads.Contains(method, StringComparer.Ordinal)) return "library_read";
+        if (LibraryWriteMethods.OperationFor(method) is { } libraryWrite) return libraryWrite;
         if (VciMethods.Read.Contains(method, StringComparer.Ordinal)) return "vci_read";
         if (method == VciMethods.Plan || VciMethods.Write.Contains(method, StringComparer.Ordinal)) return "vci_write";
         return method switch
@@ -104,8 +109,6 @@ public static class ProjectCapabilityCatalog
             "browse_project_tree_v3_snapshot" or "read_hardware_page_candidates" => "browse_project_tree",
             "get_basic_project_status" => "get_project_status",
             "probe_open_project_rebind" or "probe_project_status_for_lifecycle" => "open_project",
-            "probe_network_object_attributes" => "network_read",
-            "probe_io_system_qualification" or "probe_subnet_lifecycle_mutations" => "network_write",
             _ => method
         };
     }
@@ -126,10 +129,9 @@ public static class ProjectCapabilityCatalog
         if (containerKind == ProjectContainerKinds.StandaloneProject)
             return Standalone.Any(item => item.Operation == mapped);
         if (containerKind == ProjectContainerKinds.LocalSession)
-            return !StandaloneOnlyProbes.Contains(operation, StringComparer.Ordinal)
-                && (BasicLocalOperations.Contains(mapped, StringComparer.Ordinal)
+            return BasicLocalOperations.Contains(mapped, StringComparer.Ordinal)
                 || ProjectContentReadOperations.Contains(mapped, StringComparer.Ordinal)
-                || ProjectContentOperations.Contains(mapped, StringComparer.Ordinal));
+                || ProjectContentOperations.Contains(mapped, StringComparer.Ordinal);
         return false;
     }
 
@@ -154,7 +156,7 @@ public static class ProjectCapabilityCatalog
                     ? ProjectCapabilityApplicabilities.NotYetDelivered
                     : ProjectCapabilityApplicabilities.ProjectContent
             });
-        foreach (var operation in StandaloneLifecycleOperations.Concat(StandaloneVciOperations))
+        foreach (var operation in StandaloneLifecycleOperations.Concat(StandaloneVciOperations).Concat(StandaloneLibraryOperations))
             result.Add(new ProjectCapabilityInfo
             {
                 Operation = operation,

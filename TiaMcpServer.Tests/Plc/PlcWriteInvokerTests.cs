@@ -31,13 +31,6 @@ public sealed class PlcWriteInvokerTests
         ["dataType"] = "Bool",
     };
 
-    private static OpennessWorkerClient CreateClient(string? workerPath = null)
-        => new(
-            new ProjectSessionBinding(null),
-            logger: null,
-            workerExecutablePath: workerPath ?? FakeWorkerLocator.Locate(),
-            accessPolicy: new OperationAccessPolicy(McpAccessMode.Full));
-
     private static object SentinelFor(PropertyInfo property, string fieldName, string operation)
     {
         if (fieldName == "format")
@@ -101,7 +94,8 @@ public sealed class PlcWriteInvokerTests
     public static TheoryData<string> AllWriteOperations()
     {
         var data = new TheoryData<string>();
-        foreach (var name in PlcOperationCatalog.WriteOperationNames)
+        // Patches resolve to update_block_logic in the domain; no patch worker method exists.
+        foreach (var name in PlcOperationCatalog.WriteOperationNames.Where(name => name != "patch_block_logic"))
         {
             data.Add(name);
         }
@@ -115,14 +109,20 @@ public sealed class PlcWriteInvokerTests
     {
         var (request, _) = Build(operation);
         var binding = new ProjectSessionBinding(null);
-        using var client = new OpennessWorkerClient(
-            binding, logger: null, workerExecutablePath: FakeWorkerLocator.Locate(),
-            accessPolicy: new OperationAccessPolicy(McpAccessMode.Full));
+        using var client = FakeWorkerClients.Create(McpAccessMode.Full, binding: binding);
         await FakeWorkerBinding.BindVerifiedAsync(client, binding, "echo");
 
-        var result = await new PlcWriteDomain(client).MutateAsync(request);
+        // Isolate request forwarding; domain execution-evidence admission is covered by PlcDirectApplyTests.
+        var result = await PlcWorkerInvoker.InvokeWriteAsync(client, request);
 
         Assert.True(result.Success, result.Error);
+        if (operation == "update_block_logic")
+        {
+            // The echo fixture supplies a real-shaped import outcome, still validated by the client.
+            Assert.NotNull(result.BlockImportOutcome);
+            Assert.Equal("success", result.BlockImportOutcome.ImportResultState);
+            Assert.True(result.BlockImportOutcome.TargetMutationCommitted);
+        }
         using var echoed = JsonDocument.Parse(result.Payload);
         Assert.Equal(Path.GetFullPath("echo"), echoed.RootElement.GetProperty("projectPath").GetString());
     }
@@ -133,9 +133,7 @@ public sealed class PlcWriteInvokerTests
     {
         var (request, expected) = Build(operation);
         var binding = new ProjectSessionBinding(null);
-        using var client = new OpennessWorkerClient(
-            binding, logger: null, workerExecutablePath: FakeWorkerLocator.Locate(),
-            accessPolicy: new OperationAccessPolicy(McpAccessMode.Full));
+        using var client = FakeWorkerClients.Create(McpAccessMode.Full, binding: binding);
         await FakeWorkerBinding.BindVerifiedAsync(client, binding, "echo");
 
         var result = await PlcWorkerInvoker.InvokeWriteAsync(client, request);
@@ -161,9 +159,7 @@ public sealed class PlcWriteInvokerTests
         var (request, _) = Build(operation);
         request.Format = operation == "update_block_logic" ? "source" : null;
         var binding = new ProjectSessionBinding(null);
-        using var client = new OpennessWorkerClient(
-            binding, logger: null, workerExecutablePath: FakeWorkerLocator.Locate(),
-            accessPolicy: new OperationAccessPolicy(McpAccessMode.Full));
+        using var client = FakeWorkerClients.Create(McpAccessMode.Full, binding: binding);
         await FakeWorkerBinding.BindVerifiedAsync(client, binding, "echo");
 
         var result = await PlcWorkerInvoker.InvokeWriteAsync(client, request);
@@ -177,7 +173,7 @@ public sealed class PlcWriteInvokerTests
     [Fact]
     public async Task InvalidFormatIsValidationErrorWithNotSentOutcome()
     {
-        using var client = CreateClient(Path.Combine(Path.GetTempPath(), Guid.NewGuid() + ".exe"));
+        using var client = FakeWorkerClients.Create(McpAccessMode.Full, workerPath: Path.Combine(Path.GetTempPath(), Guid.NewGuid() + ".exe"));
 
         var result = await PlcWorkerInvoker.InvokeWriteAsync(client, new PlcOperationRequest
         {
@@ -202,7 +198,7 @@ public sealed class PlcWriteInvokerTests
     [Fact]
     public async Task InvalidTypeFormatIsValidationErrorWithoutOutcome()
     {
-        using var client = CreateClient(Path.Combine(Path.GetTempPath(), Guid.NewGuid() + ".exe"));
+        using var client = FakeWorkerClients.Create(McpAccessMode.Full, workerPath: Path.Combine(Path.GetTempPath(), Guid.NewGuid() + ".exe"));
 
         var result = await PlcWorkerInvoker.InvokeWriteAsync(client, new PlcOperationRequest
         {
@@ -221,7 +217,7 @@ public sealed class PlcWriteInvokerTests
     [Fact]
     public async Task UnsupportedOperationIsValidationError()
     {
-        using var client = CreateClient(Path.Combine(Path.GetTempPath(), Guid.NewGuid() + ".exe"));
+        using var client = FakeWorkerClients.Create(McpAccessMode.Full, workerPath: Path.Combine(Path.GetTempPath(), Guid.NewGuid() + ".exe"));
 
         var result = await PlcWorkerInvoker.InvokeWriteAsync(
             client, new PlcOperationRequest { OperationId = "x", Operation = "get_block_content", BlockPath = "a/b" });

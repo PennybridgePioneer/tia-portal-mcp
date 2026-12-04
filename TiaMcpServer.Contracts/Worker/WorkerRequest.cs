@@ -1,5 +1,6 @@
 using TiaMcpServer.Contracts.CrossReferences;
 using TiaMcpServer.Contracts.Hmi;
+using TiaMcpServer.Contracts.Library;
 using TiaMcpServer.Contracts.Network;
 using TiaMcpServer.Contracts.Project;
 using TiaMcpServer.Contracts.Vci;
@@ -24,7 +25,9 @@ public class WorkerRequest
 {
     public HmiWriteRequestInfo? HmiWrite { get; set; }
 
-    #region Common — dispatch and write-confirmation flags
+    public LibraryWriteRequestInfo? LibraryWrite { get; set; }
+
+    #region Common — dispatch and project identity
 
     /// <summary>Operation name, dispatched by the worker's switch in Program.cs.</summary>
     public string Method { get; set; } = string.Empty;
@@ -46,11 +49,6 @@ public class WorkerRequest
     /// a content read.
     /// </summary>
     public WorkerSessionIdentity? ExpectedSessionIdentity { get; set; }
-
-    /// <summary>
-    /// Set by write operations except update_block_logic and update_type_content. Never set by reads.
-    /// </summary>
-    public bool Confirm { get; set; }
 
     #endregion
 
@@ -108,6 +106,12 @@ public class WorkerRequest
     /// worker compares against the freshly exported text before writing.
     /// </summary>
     public string? ExpectedContentHash { get; set; }
+
+    /// <summary>
+    /// Forwarded by: update_block_logic in source format only. Host-selected compile deferral;
+    /// defaults to false and is not a public tool argument.
+    /// </summary>
+    public bool DeferBlockCompilation { get; set; }
 
     /// <summary>
     /// Forwarded by: get_type_content, update_type_content, get_block_content,
@@ -224,6 +228,13 @@ public class WorkerRequest
 
     #endregion
 
+    #region Library reads
+
+    /// <summary>Forwarded by: every library_* read method.</summary>
+    public LibraryQueryInfo? LibraryQuery { get; set; }
+
+    #endregion
+
     #region Network devices
 
     /// <summary>Forwarded by: add_network_device.</summary>
@@ -322,7 +333,7 @@ public class WorkerRequest
     public string? NetworkObjectCursor { get; set; }
 
     /// <summary>
-    /// Forwarded by: inspect_network_object, probe_network_object_attributes. Mapped from the
+    /// Forwarded by: inspect_network_object. Mapped from the
     /// host's <c>NetworkObjectTarget</c>
     /// to a fresh <see cref="NetworkObjectSelectorInfo"/>; item-path segments are deep-copied so
     /// the worker never holds a reference to the caller's mutable list.
@@ -330,9 +341,8 @@ public class WorkerRequest
     public NetworkObjectSelectorInfo? NetworkObjectTarget { get; set; }
 
     /// <summary>
-    /// Forwarded by: inspect_network_object, probe_network_object_attributes (optional). The
-    /// public inspection path validates [1, 200] unique names; the internal probe repeats that
-    /// validation because direct probe callers bypass the public host validation path.
+    /// Forwarded by: inspect_network_object (optional). The public inspection path validates
+    /// [1, 200] unique names.
     /// </summary>
     public List<string>? NetworkAttributeNames { get; set; }
 
@@ -361,32 +371,6 @@ public class WorkerRequest
     /// means leave it unchanged).
     /// </summary>
     public string? SubnetTransmissionSpeed { get; set; }
-
-    #endregion
-
-    #region Internal Network Phase 4 live mutation probe
-
-    /// <summary>Forwarded only by: probe_subnet_lifecycle_mutations.</summary>
-    public string? ProbeRunId { get; set; }
-
-    /// <summary>Forwarded only by: probe_subnet_lifecycle_mutations.</summary>
-    public string? ProbeConnectedEthernetSubnetId { get; set; }
-
-    /// <summary>Forwarded only by: probe_subnet_lifecycle_mutations.</summary>
-    public string? ProbeConnectedProfibusSubnetId { get; set; }
-
-    /// <summary>Forwarded only by: probe_subnet_lifecycle_mutations.</summary>
-    public int? ProbeProfibusHighestAddress { get; set; }
-
-    /// <summary>Forwarded only by: probe_subnet_lifecycle_mutations.</summary>
-    public string? ProbeProfibusTransmissionSpeed { get; set; }
-
-    #endregion
-
-    #region Internal Network Phase 5 IO-system qualification probe
-
-    /// <summary>Forwarded only by: probe_io_system_qualification.</summary>
-    public IoSystemQualificationProbeInfo? IoSystemQualification { get; set; }
 
     #endregion
 

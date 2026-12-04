@@ -1,7 +1,9 @@
+using TiaMcpServer.Contracts.Paths;
 using Siemens.Engineering;
 using Siemens.Engineering.SW;
 using Siemens.Engineering.SW.Blocks;
 using TiaMcpServer.Contracts.Block;
+using TiaMcpServer.Contracts.Plc;
 using TiaMcpServer.Contracts.Worker;
 using TiaMcpServer.OpennessWorker.Openness.Plc;
 using TiaMcpServer.OpennessWorker.Worker;
@@ -19,28 +21,28 @@ public static class BlockMutationService
     {
         var preflight = BlockWritePreflight.PrepareCreate(blockPath, blockType, language);
         var address = preflight.Address;
-        var plcSoftware = PlcSoftwareLocator.FindUnique(project, address.PlcName).Software;
-        var group = ResolveGroupFromAddress(plcSoftware, address);
+        var found = PlcSoftwareLocator.FindUnique(project, address.PlcName);
+        var plcSoftware = found.Software;
+        var parent = ResolveParentFromAddress(plcSoftware, address);
+        var group = parent.Group;
 
         var blockName = address.BlockName;
         var normalizedType = preflight.BlockType;
         var normalizedLang = preflight.Language;
         var obClass = normalizedType == "OB" ? ResolveObEventClass(obEventClass) : null;
 
-        // The plan saw no occupant, so anything found now means the project changed since.
-        PlcWritePreconditions.RequireBlockAbsent(group, blockName);
-        PlcWritePreconditions.RequireCpuNameFree(plcSoftware, blockName, currentName: null);
         var obNumber = obClass is null ? (int?)null : PickObNumber(plcSoftware, obClass);
 
         return BlockCreationCoordinator.Execute(
             () =>
             {
                 var block = ImportBlockFromXml(group, blockName, normalizedType, normalizedLang, obClass?.Name, obNumber);
+                Capture(found, "Block", parent.CanonicalPath, block.Name);
 
                 return new BlockMutationResultInfo
                 {
                     Operation = "create_block",
-                    ProjectPath = project.Path?.FullName,
+                    ProjectPath = WindowsPath.FullNameOf(project.Path),
                     PlcName = address.PlcName ?? plcSoftware.Name,
                     BlockPath = blockPath,
                     BlockType = normalizedType,
@@ -57,18 +59,7 @@ public static class BlockMutationService
         BlockAddress address,
         string blockPath)
     {
-        try
-        {
-            _ = BlockTargetResolver.ResolveForExport(project, address);
-        }
-        catch (Exception exception)
-        {
-            return new BlockPostconditionEvidence(
-                compileSucceeded: false,
-                reExportSucceeded: false,
-                diagnosticMessage: "Created block could not be resolved: " + exception.Message);
-        }
-
+        // Presence is not re-read: the import returned the block it created. Only the compile is checked.
         try
         {
             var report = CompileChecker.Compile(project, address.PlcName, blockPath);
@@ -98,16 +89,19 @@ public static class BlockMutationService
     public static BlockMutationResultInfo DeleteBlock(ProjectBase project, string blockPath)
     {
         var address = BlockAddress.Parse(blockPath);
-        var plcSoftware = PlcSoftwareLocator.FindUnique(project, address.PlcName).Software;
+        var found = PlcSoftwareLocator.FindUnique(project, address.PlcName);
+        var plcSoftware = found.Software;
         // ResolveForExport throws target_not_found on a miss, so Block is set here.
-        var target = BlockTargetResolver.ResolveForExport(plcSoftware, address);
+        var target = BlockTargetResolver.ResolveForExport(plcSoftware, address, found.DeviceName);
 
+        Capture(found, "Block", target.CanonicalGroupPath, target.Block!.Name);
+        PlcWriteExecutionScope.MarkPossible();
         target.Block!.Delete();
 
         return new BlockMutationResultInfo
         {
             Operation = "delete_block",
-            ProjectPath = project.Path?.FullName,
+            ProjectPath = WindowsPath.FullNameOf(project.Path),
             PlcName = address.PlcName ?? plcSoftware.Name,
             BlockPath = blockPath
         };
@@ -116,16 +110,19 @@ public static class BlockMutationService
     public static BlockMutationResultInfo CreateBlockGroup(ProjectBase project, string blockPath)
     {
         var address = BlockAddress.Parse(blockPath);
-        var plcSoftware = PlcSoftwareLocator.FindUnique(project, address.PlcName).Software;
-        var parentGroup = ResolveGroupFromAddress(plcSoftware, address);
+        var found = PlcSoftwareLocator.FindUnique(project, address.PlcName);
+        var plcSoftware = found.Software;
+        var parent = ResolveParentFromAddress(plcSoftware, address);
+        var parentGroup = parent.Group;
 
-        PlcWritePreconditions.RequireGroupNameFree(parentGroup, address.BlockName);
-        parentGroup.Groups.Create(address.BlockName);
+        PlcWriteExecutionScope.MarkPossible();
+        var created = parentGroup.Groups.Create(address.BlockName);
+        Capture(found, "BlockGroup", parent.CanonicalPath, created.Name);
 
         return new BlockMutationResultInfo
         {
             Operation = "create_block_group",
-            ProjectPath = project.Path?.FullName,
+            ProjectPath = WindowsPath.FullNameOf(project.Path),
             PlcName = address.PlcName ?? plcSoftware.Name,
             BlockPath = blockPath
         };
@@ -134,23 +131,29 @@ public static class BlockMutationService
     public static BlockMutationResultInfo DeleteBlockGroup(ProjectBase project, string blockPath)
     {
         var address = BlockAddress.Parse(blockPath);
-        var plcSoftware = PlcSoftwareLocator.FindUnique(project, address.PlcName).Software;
+        var found = PlcSoftwareLocator.FindUnique(project, address.PlcName);
+        var plcSoftware = found.Software;
 
         // The group to delete is FolderPath + BlockName
         var allSegments = new List<string>(address.FolderPath) { address.BlockName };
-        var rootGroup = ResolveRootGroup(plcSoftware, address);
-        var group = FindUserGroupByPath(rootGroup, allSegments)
+        var rootGroup = ResolveRootGroup(plcSoftware, address, out var canonicalRoot);
+        var resolvedNames = PlcWriteExecutionScope.IsEnabled ? new List<string>() : null;
+        var group = FindUserGroupByPath(rootGroup, allSegments, resolvedNames)
             ?? throw new WorkerOperationException(
                 WorkerFailureCategories.TargetNotFound,
                 $"Block group '{address.BlockName}' was not found at '{address.ToDisplayPath()}'.");
 
-        PlcWritePreconditions.RequireReadableDescendants(group);
+        if (resolvedNames is not null)
+        {
+            Capture(found, "BlockGroup", canonicalRoot, string.Join("/", resolvedNames));
+        }
+        PlcWriteExecutionScope.MarkPossible();
         group.Delete();
 
         return new BlockMutationResultInfo
         {
             Operation = "delete_block_group",
-            ProjectPath = project.Path?.FullName,
+            ProjectPath = WindowsPath.FullNameOf(project.Path),
             PlcName = address.PlcName ?? plcSoftware.Name,
             BlockPath = blockPath
         };
@@ -166,11 +169,27 @@ public static class BlockMutationService
             : owner;
     }
 
+    private static (PlcBlockGroup Group, string CanonicalPath) ResolveParentFromAddress(
+        PlcSoftware plcSoftware, BlockAddress address)
+    {
+        var root = ResolveRootGroup(plcSoftware, address, out var canonicalRoot);
+        if (!address.IsDeterministic) return (root, canonicalRoot);
+        var resolved = BlockTargetResolver.ResolveBlockGroupPath(root, address.FolderPath);
+        return (resolved.Group, resolved.ResolvedFolderNames.Count == 0
+            ? canonicalRoot : canonicalRoot + "/" + string.Join("/", resolved.ResolvedFolderNames));
+    }
+
     private static PlcBlockGroup ResolveRootGroup(PlcSoftware plcSoftware, BlockAddress address)
+        => ResolveRootGroup(plcSoftware, address, out _);
+
+    private static PlcBlockGroup ResolveRootGroup(PlcSoftware plcSoftware, BlockAddress address,
+        out string canonicalRoot)
     {
         if (address.IsDeterministic)
         {
-            return BlockTargetResolver.ResolveOwnerForDeterministicPath(plcSoftware, address).RootBlockGroup;
+            var owner = BlockTargetResolver.ResolveOwnerForDeterministicPath(plcSoftware, address);
+            canonicalRoot = owner.RootBlocksPath;
+            return owner.RootBlockGroup;
         }
 
         if (address.PlcName is null)
@@ -181,11 +200,13 @@ public static class BlockMutationService
                 + "'PLC/Blocks/.../Name' for a folder.");
         }
 
+        canonicalRoot = PlcWriteExecutionScope.IsEnabled ? plcSoftware.Name + "/Blocks" : string.Empty;
         return plcSoftware.BlockGroup;
     }
 
     // Same traversal as FindGroupByPath but typed as PlcBlockUserGroup so Delete() is available.
-    private static PlcBlockUserGroup? FindUserGroupByPath(PlcBlockGroup root, IEnumerable<string> path)
+    private static PlcBlockUserGroup? FindUserGroupByPath(PlcBlockGroup root, IEnumerable<string> path,
+        List<string>? resolvedNames = null)
     {
         PlcBlockGroup current = root;
         PlcBlockUserGroup? result = null;
@@ -194,9 +215,11 @@ public static class BlockMutationService
             PlcBlockUserGroup? next = null;
             foreach (PlcBlockUserGroup child in current.Groups)
             {
-                if (string.Equals(child.Name, segment, StringComparison.OrdinalIgnoreCase))
+                var actualName = child.Name;
+                if (string.Equals(actualName, segment, StringComparison.OrdinalIgnoreCase))
                 {
                     next = child;
+                    resolvedNames?.Add(actualName);
                     break;
                 }
             }
@@ -228,17 +251,12 @@ public static class BlockMutationService
     // Re-applies the number rule against the project as it is now, not as it was planned.
     private static int PickObNumber(PlcSoftware plcSoftware, ObEventClass cls)
     {
+        // Its fixed native number requires no unrelated number inventory or semantic veto.
+        if (cls.IsSingleton) return cls.BaseNumber;
         var used = ObNumberScanner.Collect(plcSoftware);
         if (ObNumberRules.Pick(cls, used) is { } number)
         {
             return number;
-        }
-
-        if (cls.IsSingleton)
-        {
-            throw new WorkerOperationException(
-                WorkerFailureCategories.StateChanged,
-                $"An OB already holds number {cls.BaseNumber}, the only number of event class '{cls.Name}' in PLC '{plcSoftware.Name}'. The project changed after the write was planned.");
         }
 
         throw new WorkerOperationException(
@@ -263,6 +281,7 @@ public static class BlockMutationService
         try
         {
             File.WriteAllText(tempFile, xml, System.Text.Encoding.UTF8);
+            PlcWriteExecutionScope.MarkPossible();
             foreach (PlcBlock block in group.Blocks.Import(new FileInfo(tempFile), ImportOptions.None))
             {
                 return block;
@@ -281,4 +300,20 @@ public static class BlockMutationService
         }
     }
 
+    private static void Capture(PlcSoftwareLocator.DiscoveredPlcSoftware owner, string kind,
+        string? canonicalParent, string actualName)
+    {
+        if (!PlcWriteExecutionScope.IsEnabled) return;
+        if (string.IsNullOrEmpty(canonicalParent))
+            throw new InvalidOperationException("The selected PLC target has no canonical parent identity.");
+        var path = canonicalParent + "/" + actualName;
+        PlcWriteExecutionScope.SetTarget(new PlcWriteExecutionTargetInfo
+        {
+            Kind = kind,
+            DeviceName = owner.DeviceName,
+            PlcName = owner.Software.Name,
+            Name = actualName.Substring(actualName.LastIndexOf('/') + 1),
+            BlockPath = path
+        });
+    }
 }

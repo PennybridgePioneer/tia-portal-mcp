@@ -6,6 +6,7 @@ using TiaMcpServer.Tools;
 using TiaMcpServer.Contracts.Project;
 using TiaMcpServer.Contracts.Shared;
 using TiaMcpServer.Contracts.Worker;
+using TiaMcpServer.Worker;
 
 namespace TiaMcpServer.Safety.Pipeline;
 
@@ -32,12 +33,13 @@ internal sealed class WriteRun<TItem, TEffect, TVerification, TResponse>
     private readonly ItemPlan<TEffect>?[] _plans;
     private readonly StructuredOperationItem?[] _outcomes;
     private readonly bool[] _mutated;
+    private readonly bool?[] _mutationEvidence;
     private readonly long?[] _durations;
     private ProjectBindingSnapshot _binding;
     private StructuredOperationBatch? _batch;
     private bool _applyStarted;
     private bool _audited;
-    private bool _userAccepted;
+    private bool _clientAccepted;
     private WriteAuditConfirmation _auditConfirmation = new("none", "not_requested");
     private int _current = -1;
     private long _itemStart;
@@ -69,6 +71,7 @@ internal sealed class WriteRun<TItem, TEffect, TVerification, TResponse>
         _plans = new ItemPlan<TEffect>?[count];
         _outcomes = new StructuredOperationItem?[count];
         _mutated = new bool[count];
+        _mutationEvidence = new bool?[count];
         _durations = new long?[count];
     }
 
@@ -132,12 +135,17 @@ internal sealed class WriteRun<TItem, TEffect, TVerification, TResponse>
             }
         }
 
-        if (_binding.IsVerified && _binding.Context is { } projectContext
-            && !ProjectCapabilityCatalog.Supports(projectContext.ContainerKind, _domain.ToolName))
+        if (_binding.IsVerified && _binding.Context is { } projectContext)
         {
-            return Finish(Failure(WritePhases.Error, new WriteToolError(
-                WorkerFailureCategories.UnsupportedCapability,
-                $"{_domain.ToolName} is unavailable for this project container.")));
+            foreach (var operation in _domain.CapabilityOperations(Items))
+            {
+                if (!ProjectCapabilityCatalog.Supports(projectContext.ContainerKind, operation))
+                {
+                    return Finish(Failure(WritePhases.Error, new WriteToolError(
+                        WorkerFailureCategories.UnsupportedCapability,
+                        $"{operation} is unavailable for this project container.")));
+                }
+            }
         }
 
         _cancellationToken.ThrowIfCancellationRequested();
@@ -209,6 +217,17 @@ internal sealed class WriteRun<TItem, TEffect, TVerification, TResponse>
     private async Task<WriteReport<TEffect, TVerification>> RunLeasedAsync()
     {
         _cancellationToken.ThrowIfCancellationRequested();
+        if (!_call.DryRun && !_domain.PlansBeforeApply(Items)
+            && !(ConfirmationMode == ConfirmationMode.AskUser && _domain.ConfirmsCall(Items)))
+        {
+            if (ConfirmationMode == ConfirmationMode.Policy)
+            {
+                _auditConfirmation = new("policy", "not_requested");
+            }
+
+            return await MutateAndVerifyAsync().ConfigureAwait(false);
+        }
+
         var plan = await _domain.PlanAsync(Items).ConfigureAwait(false);
         if (!plan.Success)
         {
@@ -243,7 +262,7 @@ internal sealed class WriteRun<TItem, TEffect, TVerification, TResponse>
         }
 
         if (ConfirmationMode == ConfirmationMode.AskUser
-            && (_domain.ConfirmsEveryCall || decision.Kind == GuardDecisionKind.NeedsUser))
+            && (_domain.ConfirmsCall(Items) || decision.Kind == GuardDecisionKind.NeedsUser))
         {
             var refusal = await ConfirmAndRecheckAsync(plan, fired).ConfigureAwait(false);
             if (refusal is not null)
@@ -269,7 +288,7 @@ internal sealed class WriteRun<TItem, TEffect, TVerification, TResponse>
         var message = _domain.DescribeForConfirmation(Items, planned.Items) + "\n" + string.Join("\n", _guards
             .Where(guard => guard.Severity == WriteGuardSeverities.Acknowledge)
             .Select(guard => guard.Message));
-        _auditConfirmation = new("user", UserConfirmationOutcomes.Failed);
+        _auditConfirmation = new("client", UserConfirmationOutcomes.Failed);
         UserConfirmationResult reply;
         try
         {
@@ -279,20 +298,23 @@ internal sealed class WriteRun<TItem, TEffect, TVerification, TResponse>
         }
         catch (OperationCanceledException)
         {
-            _auditConfirmation = new("user", UserConfirmationOutcomes.Cancelled);
+            _auditConfirmation = new("client", UserConfirmationOutcomes.Cancelled);
             throw;
         }
-        _auditConfirmation = new("user", reply.Outcome);
+        _auditConfirmation = new("client", reply.Outcome);
         _cancellationToken.ThrowIfCancellationRequested();
         if (!reply.IsConfirmed)
         {
+            var denialMessage = reply.Outcome is UserConfirmationOutcomes.Declined or UserConfirmationOutcomes.Unconfirmed
+                ? $"The write was refused because the MCP client returned '{reply.Outcome}'. This response does not prove that a person saw a prompt. If no form appeared, see the troubleshooting guide."
+                : $"The write was refused because confirmation was {reply.Outcome}.";
             return new WriteToolError(WorkerFailureCategories.AccessDenied,
                 reply.Outcome == UserConfirmationOutcomes.Unsupported
                     ? "This write requires form elicitation, but this client does not support the required elicitation capability."
-                    : $"The write was refused because user confirmation was {reply.Outcome}.");
+                    : denialMessage);
         }
 
-        _userAccepted = true;
+        _clientAccepted = true;
         for (var index = 0; index < _guards.Count; index++)
         {
             if (_guards[index].Severity == WriteGuardSeverities.Acknowledge)
@@ -387,7 +409,7 @@ internal sealed class WriteRun<TItem, TEffect, TVerification, TResponse>
     {
         _cancellationToken.ThrowIfCancellationRequested();
         var item = Items[index];
-        if (_plans[index]!.DependsOn is not null)
+        if (_plans[index]?.DependsOn is not null)
         {
             var failure = await ReplanAsync(index).ConfigureAwait(false);
             if (failure is not null)
@@ -399,12 +421,27 @@ internal sealed class WriteRun<TItem, TEffect, TVerification, TResponse>
         _cancellationToken.ThrowIfCancellationRequested();
         _mutated[index] = true;
         var result = await _domain.MutateAsync(item).ConfigureAwait(false);
-        return _domain.Project(item, result);
+        _mutationEvidence[index] = _domain.MayHaveMutated(item, result);
+        return WithEngineeringError(_domain.Project(item, result), result);
     }
+
+    /// <summary>
+    /// The one place a Siemens exception reaches a write item's failure, for every domain: the worker
+    /// attaches it to the failed response and no domain projection has to remember to copy it.
+    /// </summary>
+    private static StructuredOperationItem WithEngineeringError(StructuredOperationItem projected, WorkerCallResult result)
+        => result is { Success: false, EngineeringError: { } error } && projected.Failure is { EngineeringError: null } failure
+            ? projected with { Failure = failure with { EngineeringError = error } }
+            : projected;
 
     /// <summary>Re-plans a dependent item and applies the late acknowledge rule to its guards.</summary>
     private async Task<WriteToolError?> ReplanAsync(int index)
     {
+        if (_plans[index]?.DependsOn is null)
+        {
+            return null;
+        }
+
         var item = Items[index];
         var replan = await _domain.ReplanAsync(item).ConfigureAwait(false);
         if (!replan.Success)
@@ -434,8 +471,11 @@ internal sealed class WriteRun<TItem, TEffect, TVerification, TResponse>
     {
         var index = items.FindIndex(
             item => string.Equals(item.Status, OperationBatchStatus.Failed, StringComparison.Ordinal));
+        var mutated = index >= 0 && (_mutationEvidence[index]
+            ?? (_mutated[index] && (items[index].Result is not null
+                || !WorkerFailureCategories.IsPreconditionRefusal(items[index].Failure?.Category))));
         var message = items.Count < 2 || index < 0 ? null
-            : _mutated[index] ? WriteExecution.PartialWriteMessage
+            : mutated ? WriteExecution.PartialWriteMessage
             : index > 0 ? WriteExecution.PartialWriteNotMutatedMessage
             : null;
         if (message is null)
@@ -553,7 +593,7 @@ internal sealed class WriteRun<TItem, TEffect, TVerification, TResponse>
             guard.Message,
             guard.Acknowledged,
             guard.Acknowledged == true
-                ? _userAccepted ? GuardSatisfactions.User : _auditConfirmation.By == "policy" ? GuardSatisfactions.Policy : null
+                ? _clientAccepted ? GuardSatisfactions.Client : _auditConfirmation.By == "policy" ? GuardSatisfactions.Policy : null
                 : null);
 
     /// <summary>One audit item; an operation that never ran is recorded as skipped with no duration.</summary>
@@ -570,7 +610,10 @@ internal sealed class WriteRun<TItem, TEffect, TVerification, TResponse>
             outcome?.Failure?.Category,
             outcome?.Failure?.Message,
             outcome?.Warnings ?? Array.Empty<string>(),
-            _durations.ElementAtOrDefault(index));
+            _durations.ElementAtOrDefault(index))
+        {
+            ResolvedOperation = item is null ? null : _domain.ResolvedOperationForAudit(item)
+        };
     }
 
     private static bool HasEffect(ItemPlan<TEffect>? plan) => plan is not null && plan.Effect is not null;

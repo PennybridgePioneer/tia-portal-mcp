@@ -1,7 +1,7 @@
-using System.Diagnostics;
-using System.Security.Cryptography;
 using ModelContextProtocol.Client;
 using ModelContextProtocol.Protocol;
+using System.Diagnostics;
+using System.Security.Cryptography;
 using TiaMcpServer.Contracts.Project;
 using TiaMcpServer.Tests.TestSupport;
 using Xunit;
@@ -79,7 +79,7 @@ public sealed class LocalSessionStartupProcessTests
         {
             await process.WaitForExitAsync().WaitAsync(TimeSpan.FromSeconds(15));
             Assert.Equal(1, process.ExitCode);
-            Assert.StartsWith($"Error: {expectedSource} must be an absolute .ap21 or .amc21 engineering path.",
+            Assert.StartsWith($"Error: {expectedSource} must be an absolute .ap20, .amc20, .ap21 or .amc21 engineering path.",
                 await process.StandardError.ReadToEndAsync(), StringComparison.Ordinal);
             Assert.False(File.Exists(LogPath(bundle.Path)));
         }
@@ -114,12 +114,12 @@ public sealed class LocalSessionStartupProcessTests
         Directory.CreateDirectory(directory);
         var fakeExe = FakeWorkerLocator.Locate();
         var fakeDirectory = Path.GetDirectoryName(fakeExe)!;
-        var repository = Path.GetFullPath(Path.Combine(AppContext.BaseDirectory, "..", "..", "..", ".."));
+        var repository = RepositoryFiles.Root;
         // Match the test assembly's own configuration (bin/<Configuration>/net10.0); CI builds Release.
         var configuration = Path.GetFileName(Path.GetDirectoryName(
             Path.TrimEndingDirectorySeparator(AppContext.BaseDirectory)))!;
         var hostDirectory = Path.Combine(repository, "TiaMcpServer", "bin", configuration, "net10.0");
-        var hostExe = Path.Combine(hostDirectory, "TiaMcpServer.exe");
+        var hostExe = Path.Combine(hostDirectory, ExecutableName.For("TiaMcpServer"));
         Assert.True(File.Exists(hostExe), "Build the host stub project before running the built-host process tests.");
         Assert.True(File.Exists(Path.Combine(fakeDirectory, "TiaMcpServer.FakeWorker.dll")));
         Assert.True(File.Exists(Path.Combine(fakeDirectory, "TiaMcpServer.FakeWorker.runtimeconfig.json")));
@@ -157,7 +157,7 @@ public sealed class LocalSessionStartupProcessTests
             SHA256.HashData(File.ReadAllBytes(bundledWorker)));
         Assert.False(File.Exists(Path.Combine(workerDirectory, "TiaMcpServer.OpennessWorker.dll")));
 
-        var info = new ProcessStartInfo(Path.Combine(directory, "TiaMcpServer.exe"))
+        var info = new ProcessStartInfo(Path.Combine(directory, ExecutableName.For("TiaMcpServer")))
         {
             UseShellExecute = false,
             RedirectStandardInput = true,

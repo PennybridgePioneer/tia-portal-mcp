@@ -1,5 +1,4 @@
 using Siemens.Engineering.SW.ExternalSources;
-using TiaMcpServer.Contracts.Worker;
 using TiaMcpServer.OpennessWorker.Openness.Block;
 using TiaMcpServer.OpennessWorker.Worker;
 
@@ -76,6 +75,7 @@ internal sealed class ExternalSourceScope : IDisposable
                 + "_tiamcp_" + Guid.NewGuid().ToString("N").Substring(0, 8);
 
             observer?.BeforeCreateFromFile();
+            PlcWriteExecutionScope.MarkPossible();
             var source = externalSourceGroup.ExternalSources.CreateFromFile(sourceName, filePath);
             observer?.AfterCreateFromFileReturned();
 
@@ -93,6 +93,38 @@ internal sealed class ExternalSourceScope : IDisposable
                         exception));
             }
             throw;
+        }
+    }
+
+    /// <summary>
+    /// Runs a target re-check that happens after the temporary source node was registered.
+    ///
+    /// <para>
+    /// The original precondition refusal is retained when the operation-owned node is removed.
+    /// Execution evidence still records possible mutation because source registration already ran.
+    /// If removal fails, the refusal becomes <c>worker_operation_failed</c> with the cleanup warning,
+    /// because the project may now hold a stray node. A later <see cref="Dispose"/> is a no-op.
+    /// </para>
+    /// </summary>
+    public T RecheckAfterRegistration<T>(Func<T> recheck)
+    {
+        if (recheck is null) throw new ArgumentNullException(nameof(recheck));
+
+        try
+        {
+            return recheck();
+        }
+        catch (WorkerOperationException refusal)
+            when (TiaMcpServer.Contracts.Worker.WorkerFailureCategories.IsPreconditionRefusal(refusal.FailureCategory))
+        {
+            Dispose();
+            if (ProjectNodeRemoved)
+                throw;
+
+            throw new WorkerOperationException(
+                TiaMcpServer.Contracts.Worker.WorkerFailureCategories.WorkerOperationFailed,
+                refusal.Message + " The temporary external source registered for this write could not be removed.",
+                new[] { BlockImportDiagnosticSanitizer.SourceNodeCleanupWarning() });
         }
     }
 

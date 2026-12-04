@@ -32,6 +32,24 @@ public sealed class WorkerProtocolHandshakeTests
     }
 
     [Fact]
+    public void ProtocolRequiresPlcWriteExecutionEvidenceCapability()
+    {
+        Assert.Contains("plc-write-execution-evidence-v1", WorkerProtocol.RequiredCapabilities);
+    }
+
+    [Fact]
+    public void ProtocolRequiresNetworkWriteExecutionEvidenceCapability()
+    {
+        Assert.Contains("network-write-execution-evidence-v1", WorkerProtocol.RequiredCapabilities);
+    }
+
+    [Fact]
+    public void ProtocolRequiresHmiWriteExecutionEvidenceCapability()
+    {
+        Assert.Contains("hmi-write-execution-evidence-v1", WorkerProtocol.RequiredCapabilities);
+    }
+
+    [Fact]
     public async Task CurrentFakeWorker_CompletesHelloBeforeFirstEngineeringRequest()
     {
         using var uiOpen = FakeWorkerUiOpenProject.ForWorkerRelativePath("ok");
@@ -56,6 +74,9 @@ public sealed class WorkerProtocolHandshakeTests
     [InlineData("missing-hello-contract")]
     [InlineData("wrong-protocol-version")]
     [InlineData("missing-block-import-outcome-capability")]
+    [InlineData("missing-plc-write-execution-evidence-capability")]
+    [InlineData("missing-network-write-execution-evidence-capability")]
+    [InlineData("missing-hmi-write-execution-evidence-capability")]
     [InlineData("missing-portal-selection-capabilities")]
     public async Task LegacyWorker_HandshakeFailsBeforeOriginalEngineeringMethodIsSent(string legacyMode)
     {
@@ -63,13 +84,10 @@ public sealed class WorkerProtocolHandshakeTests
             Path.GetTempPath(),
             "tia-worker-handshake-" + Guid.NewGuid().ToString("N"));
         Directory.CreateDirectory(tempDirectory);
-        var scriptPath = Path.Combine(tempDirectory, "legacy-worker.ps1");
         var requestLogPath = Path.Combine(tempDirectory, "requests.ndjson");
 
         try
         {
-            await File.WriteAllTextAsync(scriptPath, LegacyWorkerScript, new UTF8Encoding(false));
-
             var helloResponse = legacyMode switch
             {
                 "missing-hello-contract" => JsonSerializer.Serialize(new
@@ -93,6 +111,33 @@ public sealed class WorkerProtocolHandshakeTests
                         .Where(capability => capability != "typed-block-import-outcome-v1")
                         .ToArray()
                 }),
+                "missing-plc-write-execution-evidence-capability" => JsonSerializer.Serialize(new
+                {
+                    success = true,
+                    payload = "{}",
+                    protocolVersion = WorkerProtocol.Version,
+                    capabilities = WorkerProtocol.RequiredCapabilities
+                        .Where(capability => capability != "plc-write-execution-evidence-v1")
+                        .ToArray()
+                }),
+                "missing-network-write-execution-evidence-capability" => JsonSerializer.Serialize(new
+                {
+                    success = true,
+                    payload = "{}",
+                    protocolVersion = WorkerProtocol.Version,
+                    capabilities = WorkerProtocol.RequiredCapabilities
+                        .Where(capability => capability != "network-write-execution-evidence-v1")
+                        .ToArray()
+                }),
+                "missing-hmi-write-execution-evidence-capability" => JsonSerializer.Serialize(new
+                {
+                    success = true,
+                    payload = "{}",
+                    protocolVersion = WorkerProtocol.Version,
+                    capabilities = WorkerProtocol.RequiredCapabilities
+                        .Where(capability => capability != "hmi-write-execution-evidence-v1")
+                        .ToArray()
+                }),
                 "missing-portal-selection-capabilities" => JsonSerializer.Serialize(new
                 {
                     success = true,
@@ -105,41 +150,36 @@ public sealed class WorkerProtocolHandshakeTests
                 }),
                 _ => throw new InvalidOperationException($"Unknown legacy mode '{legacyMode}'.")
             };
-            var encodedHelloResponse = Convert.ToBase64String(Encoding.UTF8.GetBytes(helloResponse));
-            var powershellPath = Path.Combine(
-                Environment.SystemDirectory,
-                "WindowsPowerShell",
-                "v1.0",
-                "powershell.exe");
-            Assert.True(File.Exists(powershellPath), $"Windows PowerShell was not found at '{powershellPath}'.");
-
-            var workerArgs = string.Join(
-                " ",
-                "-NoLogo",
-                "-NoProfile",
-                "-NonInteractive",
-                "-ExecutionPolicy Bypass",
-                "-File",
-                QuoteArgument(scriptPath),
-                "-LogPath",
-                QuoteArgument(requestLogPath),
-                "-HelloResponseBase64",
-                QuoteArgument(encodedHelloResponse));
-
-            using var transport = new PersistentWorkerTransport(
-                powershellPath,
-                requestTimeout: TimeSpan.FromSeconds(5),
-                workerArgs: workerArgs);
-
-            var exception = await Assert.ThrowsAsync<PersistentWorkerTransport.WorkerProtocolMismatchException>(() =>
-                transport.SendAsync(new WorkerRequest
+            await File.WriteAllTextAsync(Path.Combine(tempDirectory, "hello-response"), helloResponse, new UTF8Encoding(false));
+            using var transport = ScriptedWorker.CreateTransport("legacy-hello", tempDirectory, TimeSpan.FromSeconds(5));
+            WorkerRequest unsentRequest = legacyMode switch
+            {
+                "missing-network-write-execution-evidence-capability" => new()
+                {
+                    Method = "configure_network_device",
+                    ProjectPath = "C:\\Projects\\MustNeverBeSent.ap21",
+                    DeviceName = "MustNeverBeSent",
+                    NodeId = "MustNeverBeSent",
+                    IpAddress = "192.168.1.2",
+                },
+                "missing-hmi-write-execution-evidence-capability" => new()
+                {
+                    Method = "hmi_create_tag_table",
+                    ProjectPath = "C:\\Projects\\MustNeverBeSent.ap21",
+                    HmiWrite = new() { TableName = "MustNeverBeSent" }
+                },
+                _ => new()
                 {
                     Method = "update_block_logic",
                     ProjectPath = "C:\\Projects\\MustNeverBeSent.ap21",
                     BlockPath = "PLC_1/Blocks/MustNeverBeSent",
                     Content = "MustNeverBeSentContent",
                     Format = SourceFormatNames.Source
-                }));
+                }
+            };
+
+            var exception = await Assert.ThrowsAsync<PersistentWorkerTransport.WorkerProtocolMismatchException>(() =>
+                transport.SendAsync(unsentRequest));
 
             Assert.Contains("protocol handshake failed before any Siemens operation", exception.Message);
             var sentLines = await ReadRequestLogAsync(requestLogPath);
@@ -150,7 +190,7 @@ public sealed class WorkerProtocolHandshakeTests
             Assert.Equal(
                 WorkerProtocol.Version,
                 helloDocument.RootElement.GetProperty("protocolVersion").GetString());
-            Assert.DoesNotContain("update_block_logic", sentLines[0]);
+            Assert.DoesNotContain(unsentRequest.Method, sentLines[0]);
             Assert.DoesNotContain("MustNeverBeSent", sentLines[0]);
             Assert.DoesNotContain("MustNeverBeSentContent", sentLines[0]);
         }
@@ -175,31 +215,4 @@ public sealed class WorkerProtocolHandshakeTests
             ? await File.ReadAllLinesAsync(path)
             : Array.Empty<string>();
     }
-
-    private static string QuoteArgument(string value)
-        => $"\"{value.Replace("\"", "\\\"")}\"";
-
-    private const string LegacyWorkerScript = """
-        param(
-            [Parameter(Mandatory = $true)][string]$LogPath,
-            [Parameter(Mandatory = $true)][string]$HelloResponseBase64
-        )
-
-        $hello = [Console]::In.ReadLine()
-        [IO.File]::AppendAllText($LogPath, $hello + [Environment]::NewLine)
-
-        $helloResponse = [Text.Encoding]::UTF8.GetString(
-            [Convert]::FromBase64String($HelloResponseBase64))
-        [Console]::Out.WriteLine($helloResponse)
-        [Console]::Out.Flush()
-
-        # A correct host stops after rejecting the hello response. If it regresses and sends the
-        # engineering request, record it and answer so the test fails promptly instead of timing out.
-        $next = [Console]::In.ReadLine()
-        if ($null -ne $next) {
-            [IO.File]::AppendAllText($LogPath, $next + [Environment]::NewLine)
-            [Console]::Out.WriteLine('{"success":true,"payload":"unexpected engineering request"}')
-            [Console]::Out.Flush()
-        }
-        """;
 }

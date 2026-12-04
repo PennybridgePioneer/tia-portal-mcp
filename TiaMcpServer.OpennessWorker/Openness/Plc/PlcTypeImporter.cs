@@ -46,6 +46,7 @@ internal static class PlcTypeImporter
         }
 
         var targetName = target.Type.Name;
+        CaptureExecutionTarget(target, targetName);
 
         // 3. Refuse if the submitted document declares a different object.
         if (!PlcTypeSourcePreflight.TryReadDeclaredName(
@@ -75,8 +76,8 @@ internal static class PlcTypeImporter
 
         // 4/5. Apply the document.
         var outcome = string.Equals(format, SourceFormatNames.Xml, StringComparison.Ordinal)
-            ? ImportXml(target, sourceContent)
-            : ImportSource(target, targetName, sourceContent);
+            ? ImportXml(project, address, target, targetName, sourceContent)
+            : ImportSource(project, address, target, targetName, sourceContent);
 
         // 6. Verify, carrying whether the temporary project node made it back out.
         var evidence = PlcTypePostconditionVerifier.BuildEvidence(project, address, format, outcome.ProjectNodeRemoved);
@@ -97,8 +98,14 @@ internal static class PlcTypeImporter
     /// Simatic ML goes straight into the resolved group's own composition — no external source node
     /// is created, so there is nothing that could survive in the project.
     /// </summary>
-    private static ImportOutcome ImportXml(ResolvedTypeTarget target, string sourceContent)
+    private static ImportOutcome ImportXml(
+        ProjectBase project,
+        PlcTypeAddress address,
+        ResolvedTypeTarget expectedTarget,
+        string targetName,
+        string sourceContent)
     {
+        var target = RequireCurrentTarget(project, address, expectedTarget, targetName);
         var stagingDirectory = Path.Combine(
             Path.GetTempPath(), "tia-mcp-type-import-" + Guid.NewGuid().ToString("N"));
         Directory.CreateDirectory(stagingDirectory);
@@ -108,6 +115,8 @@ internal static class PlcTypeImporter
             var path = Path.Combine(stagingDirectory, target.DocumentName + ".xml");
             File.WriteAllText(path, sourceContent, Encoding.UTF8);
 
+            target = RequireCurrentTarget(project, address, expectedTarget, targetName);
+            PlcWriteExecutionScope.MarkPossible();
             var imported = target.Group.Types.Import(new FileInfo(path), ImportOptions.Override);
             return new ImportOutcome(projectNodeRemoved: true, imported?.Count ?? 0);
         }
@@ -124,13 +133,16 @@ internal static class PlcTypeImporter
     /// including a throwing GenerateBlocksFromSource.
     /// </summary>
     private static ImportOutcome ImportSource(
-        ResolvedTypeTarget target,
+        ProjectBase project,
+        PlcTypeAddress address,
+        ResolvedTypeTarget expectedTarget,
         string targetName,
         string sourceContent)
     {
         // target.ExternalSourceGroup, not one re-derived from the type: for a type inside a
         // software unit this is the unit's own group, and registering under the top-level PLC
         // instead would generate a stray type there and leave the real one untouched.
+        var target = RequireCurrentTarget(project, address, expectedTarget, targetName);
         var scope = ExternalSourceScope.Create(
             target.ExternalSourceGroup, targetName + ".udt", sourceContent);
 
@@ -138,6 +150,9 @@ internal static class PlcTypeImporter
 
         try
         {
+            target = scope.RecheckAfterRegistration(
+                () => RequireCurrentTarget(project, address, expectedTarget, targetName));
+            PlcWriteExecutionScope.MarkPossible();
             generated = target.UserGroup is not null
                 ? scope.Source.GenerateBlocksFromSource(target.UserGroup, GenerateBlockOption.None)
                 // The Types root is a PlcTypeSystemGroup, not a user group, so there is no group to
@@ -152,6 +167,45 @@ internal static class PlcTypeImporter
         }
 
         return new ImportOutcome(scope.ProjectNodeRemoved, generated?.Count ?? 0);
+    }
+
+    private static ResolvedTypeTarget RequireCurrentTarget(
+        ProjectBase project,
+        PlcTypeAddress address,
+        ResolvedTypeTarget expectedTarget,
+        string targetName)
+    {
+        var current = PlcTypeTargetResolver.ResolveForImport(project, address);
+        if (current.Type is null)
+        {
+            throw new WorkerOperationException(WorkerFailureCategories.TargetNotFound,
+                $"No PLC data type exists at '{address.ToDisplayPath()}'. update_type_content never creates one.");
+        }
+
+        if (!object.Equals(current.Type, expectedTarget.Type)
+            || !object.Equals(current.Group, expectedTarget.Group)
+            || !object.Equals(current.ExternalSourceGroup, expectedTarget.ExternalSourceGroup)
+            || !string.Equals(current.Type.Name, targetName, StringComparison.Ordinal))
+        {
+            throw new WorkerOperationException(WorkerFailureCategories.StateChanged,
+                "The PLC data type target or owner changed after its content was checked. Read the current content before retrying.");
+        }
+
+        CaptureExecutionTarget(current, targetName);
+        return current;
+    }
+
+    private static void CaptureExecutionTarget(ResolvedTypeTarget target, string targetName)
+    {
+        if (!PlcWriteExecutionScope.IsEnabled) return;
+        PlcWriteExecutionScope.SetTarget(new PlcWriteExecutionTargetInfo
+        {
+            Kind = "Type",
+            DeviceName = target.DeviceName ?? string.Empty,
+            PlcName = target.PlcName ?? string.Empty,
+            Name = targetName,
+            TypePath = target.CanonicalGroupPath is null ? null : target.CanonicalGroupPath + "/" + targetName
+        });
     }
 
     private static void TryDeleteDirectory(string directory)

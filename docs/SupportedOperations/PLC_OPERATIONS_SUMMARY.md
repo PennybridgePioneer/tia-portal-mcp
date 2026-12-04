@@ -20,7 +20,7 @@ Use `bind_project` in any mode to adopt or switch to an already-open project; a 
 requires `forceRebind:true`. Ordinary PLC reads never bind, switch or open. Only `open_project` and
 `create_project` open projects. Lifecycle runs in read-write with one confirmation form per actual
 call, or in full without server elicitation; block guards stop the call in every mode. The complete
-tool counts are 8/19/19. Read-only never opens, creates, saves or closes a project.
+tool counts are 9/21/21. Read-only never opens, creates, saves or closes a project.
 
 ## PLC reads (`plc_read`)
 
@@ -45,7 +45,7 @@ rejection before anything ran.
   and `folderPath` the tables directly in one folder (written as the inventory emits it, `/` or
   `/Line/Cell`); both are case-insensitive and combine with `plcName`. A narrowing that matches no
   table fails the item with `target_not_found`, unless part of the tree was unreadable.
-- Content tools act on the bound project only; with no verified binding (a configured `--project` is grounded by status first) they fail closed with `binding_conflict`; call `bind_project` first.
+- Content tools are gated on the verified binding and may also read Portal-scope global libraries of the bound Portal; with no verified binding (a configured `--project` is grounded by status first) they fail closed with `binding_conflict`; call `bind_project` first.
   An unbound call returns one root error, never per-item failures. Reads never bind, switch or open a project.
 
 Budget: a value over the value budget or a document over the response budget (60,000 and 180,000
@@ -151,13 +151,15 @@ but the project tree has no node type for them), `DeviceItem`,
 `Subnet` and `Node` (no service observed), technology-object instance DBs and WinCC Classic HMI tags
 (not present in the spike project). `Device`, `PlcSoftware`, `SoftwareUnit` and `TagTable` are not
 owners themselves; they only enumerate the owners beneath them. See Appendix B of the
-[design spec](../superpowers/specs/2026-10-05-plc-read-write-and-cross-references-design.md).
+[design spec](https://github.com/Czarnak/tia-portal-mcp/blob/docs-archive-2026-10-30/docs/superpowers/specs/2026-10-05-plc-read-write-and-cross-references-design.md).
 
 ## PLC writes (`plc_write`)
 
 `plc_write(operations, dryRun=false)` runs up to 50 PLC software writes in caller order against one
-verified, already-open project. Omitted `dryRun` or `dryRun:false` executes; `dryRun:true` returns
-`phase:preview` with effects, `dependsOn` and guards, without mutation. No confirmation prompt is sent
+verified, already-open project, using write contract `3.0` (`plc_read` stays `1.0`). Its 15 operations
+are listed below. Omitted `dryRun` or `dryRun:false` executes; `dryRun:true` returns
+`phase:preview` with effects, `dependsOn` and guards, without mutation. Actual apply prepares each current
+item directly, without descriptive planning or replanning, and returns `effects:[]`. No confirmation prompt is sent
 in any mode. Each item has a unique, non-blank `operationId` of at most 256 characters; the tool acts on the
 bound project only (an item `projectPath` is rejected as `validation_error`). The tool never
 saves, downloads, or controls a PLC.
@@ -165,6 +167,7 @@ saves, downloads, or controls a PLC.
 | Operation | Required inputs | Optional inputs |
 |---|---|---|
 | `update_block_logic` | `blockPath`, `content`, `expectedContentHash` | `format` (`xml` by default; `source` for global DBs and SCL blocks) |
+| `patch_block_logic` | `blockPath`, `expectedContentHash`, nonempty `edits: [{oldText,newText}]` | `format` (`xml` by default; `source` for eligible blocks) |
 | `update_type_content` | `typePath`, `content`, `expectedContentHash` | `format` (`source` by default) |
 | `create_block` | `blockPath`, `blockType` | `language`, `obEventClass` |
 | `delete_block` | `blockPath` | — |
@@ -179,13 +182,23 @@ saves, downloads, or controls a PLC.
 
 `create_block` accepts `FB`, `FC`, `OB`, or `GlobalDB`. Applicable block types support `LAD`, `FBD`, `STL`, `SCL`, and `GRAPH`. `GRAPH` is not supported for `OB`. `STL` FB, FC and OB creation works.
 
+GlobalDB creation leaves the memory layout to Portal's destination default. The generated XML
+omits the writable MemoryLayout assignment, allowing the same document in PLC-root and
+software-unit block folders; software units require optimized access.
+See the [scoped V21 qualification](../superpowers/acceptance/reports/2026-11-08-globaldb-software-units-live-verification.md).
+
 OB creation takes `obEventClass`, a closed set of 15 names, omitted meaning `ProgramCycle`:
 `ProgramCycle`, `Startup`, `TimeOfDay`, `TimeDelayInterrupt`, `CyclicInterrupt`,
 `HardwareInterrupt`, `Status`, `Update`, `Profile`, `TimeErrorInterrupt`, `DiagnosticErrorInterrupt`,
 `PullOrPlugOfModules`, `RackOrStationFailure`, `ProgrammingError` and `IOAccessError`. The server
 picks the OB number: a singleton class gets its base number; a multi-instance class gets its base
 number if no OB in the PLC holds it, otherwise the lowest free number from 123 to 32767 (only OB
-numbers count, including OBs in software units and system groups). `dryRun` shows the planned
+numbers count, including OBs in software units and system groups). A singleton base number is used even
+when occupied: Portal decides native acceptance. Block creation retains its block-only compile, which
+does not detect the demonstrated duplicate-singleton multiplicity. `dryRun` reports the informational
+guard `plc_ob_singleton_number_held` when an existing or earlier in-call OB holds that number, and
+every completed singleton OB creation carries an item warning to run `compile_check` for the whole
+PLC (apply reads no OB inventory, so it cannot tell whether the number was held). `dryRun` shows the planned
 `number` and `obEventClass` in the effect. Each applied `create_block` result carries `number` (the
 created block's number; null for other block operations) and `obEventClass` (null for non-OB), both
 always written. An unknown `obEventClass` is `validation_error` listing the valid names; so is
@@ -197,7 +210,7 @@ records the V21 run.
 
 `create_block`, `create_block_group` and `delete_block_group` take a deterministic group path or the
 two-segment `PLC/Name` (the PLC root group); a one-segment path is `validation_error`.
-`update_block_logic` and `delete_block` resolve the block uniquely across the PLC, so a missing block
+`update_block_logic`, `patch_block_logic` and `delete_block` resolve the block uniquely across the PLC, so a missing block
 is `target_not_found`. The PLC itself is resolved uniquely across every device, including grouped
 devices; several matches are `target_ambiguous`.
 
@@ -205,35 +218,247 @@ devices; several matches are `target_ambiguous`.
 
 `update_block_logic` and `update_type_content` take the whole document as `content`, together with
 `expectedContentHash`: the `contentHash` from a `plc_read` of the same object in the same format.
-If the object changed since that read, the call fails with `state_changed` before anything runs; a
-change between planning and import fails that item with `state_changed`. A document over the value
-budget (60,000 characters by default) is omitted from `plc_read`, has no hash, and cannot be updated through
-`plc_write`. A source declaring more than one object (a `withDependencies` read) is refused.
-Block updates import into the existing block, compile the affected PLC scope, and verify the result
-by re-export; type updates require a declaration whose name matches the target. Import/update never
+`patch_block_logic` instead takes small text replacements in `edits`, using the same hash precondition.
+The worker checks that hash against a fresh whole export immediately before import. A stale hash
+fails that ordered item with `state_changed`; earlier items remain applied and later items are skipped.
+An empty fresh export is unavailable concurrency evidence and fails `worker_operation_failed`
+before import, even when the supplied hash matches empty text.
+Patch preparation also checks its fresh whole-export hash before resolving anchors. The public read
+value budget (60,000 characters by default) can omit content and its hash, but is a delivery limit,
+not an editing limit: a valid fresh hash obtained from a complete same-format export, for example
+using a larger read budget, remains usable. Execution never uses a truncated export. A source
+declaring more than one object (a `withDependencies` read) is refused.
+Block updates import into the existing block and verify the result by re-export (the verification
+`contentHash`, below). Compilation normally runs per operation and is reported separately in
+`result.importOutcome.compileStage` and `compileReport`; eligible source batches defer only that
+compile step to shared finalization below. Compiler errors or unavailable compile evidence alone
+do not fail a completed, verified import or skip later batch items. Import success
+does not certify that the PLC compiles. Import, final verification, and Portal-loss failures still
+fail the item. Type updates require a declaration whose name matches the target. Import/update never
 creates, renames, deletes, or upserts the addressed object. A preview can carry a bounded
 `contentDiff` of current versus requested text (see the
 [import/export options](IMPORT_EXPORT_OPTIONS_SUMMARY.md)). A failed `update_block_logic` import
-reports `blockImportOutcome` on the item's failure; that member is conditional on every structured tool's
+or `patch_block_logic` import reports `blockImportOutcome` on the item's failure; that member is conditional on every structured tool's
 failure schema.
+
+For an XML-only full `update_block_logic` submission, the preview compares the authoritative
+`.xml` document with the submitted XML, including a one-document XML bundle. The hash precondition
+still covers the whole served export and its companions. Other formats, multi-document submissions
+and bundle-selection failures retain whole-text diffs.
+
+### Shared source compilation
+
+A validated call containing at least two source-format `update_block_logic` or `patch_block_logic`
+items uses `compilationMode:"shared-per-plc"`. A patch counts after its source format is normalized;
+XML imports, type writes, tags and structural operations do not count and retain their existing
+behavior in a mixed call. Fewer than two eligible imports use `compilationMode:"per-operation"`.
+Generic argument or item-count rejection can occur before this mode is selected.
+
+Only the whole-PLC compile moves. Each source import still checks its hash, generates the block,
+cleans up its temporary source and performs its independent fresh final read. Completed deferred
+imports report `importOutcome.compileStage:"deferred"` with `compileReport:null`. After the mutation
+loop, one `compile_check` runs per committed compile selector, before the unchanged content-hash
+verification. A selector is exactly `BlockAddress.Parse(blockPath).PlcName`, passed with
+`blockPath:null`, preserving the former per-operation compile scope. An explicit selector matches
+PLC software or device names; an unqualified path produces a null selector and compiles every PLC
+in the bound project. Groups compare selectors case-insensitively and run in first-commit order.
+Different software/device aliases for the same PLC remain separate groups and can compile it twice.
+
+`sharedCompilations` is null in per-operation mode, previews and pre-apply rejections. After shared
+apply it is a list, possibly empty when no import committed. Each entry contains `plcName`,
+`operationIds`, `stage`, `report`, `failure` and `omission`. Its stage is `succeeded` for a passing
+report, including warnings; `failed` for compiler errors; or `unavailable` when no passing report
+or compiler-error result can be established. These compiler outcomes are informational: they do
+not change item status, verification or execution success.
+
+After an early stop, selectors with a committed import are still compiled, including an import
+that committed before a later failure. Imports without established commitment are excluded. If the
+first failed item reports `portal_lost`, `worker_timeout`, `worker_crashed`, `protocol_error` or `binding_conflict`,
+every shared compile is instead `skipped`. Cancellation before finalization leaves deferred imports
+uncompiled; run `compile_check` explicitly. No rollback or replay is added.
+
+### Patching block logic
+
+`patch_block_logic` updates an existing block only. It requires `operationId`, `operation`,
+`blockPath`, `expectedContentHash` and one or more `edits`; `format` is optional and defaults to
+`xml`. Each edit has required string `oldText` and `newText`. `oldText` must be nonblank;
+`newText:""` deletes the matched text. `content`, `typePath` and unknown fields are rejected.
+Types continue to use full-document `update_type_content`.
+
+The host checks the hash of the fresh whole served export before locating anchors. For XML, that
+hash includes companions and separator bytes, while edits search only the authoritative `.xml`
+document and produce XML-only import content. An anchor in a companion does not match. A bundle
+without a Simatic ML document is refused with guidance to compile the block and read it again.
+Source patches search the whole eligible external source. Neither route translates block languages
+or changes the existing Openness importer.
+
+Every `oldText` must match exactly once, counting overlapping occurrences: `aaa` occurs twice in
+`aaaa`. Diagnostics use zero-based indices such as `edits[0]` and distinguish zero matches,
+several matches and overlapping edits. All anchors refer to the unchanged original export; edits
+do not cascade. Original matched spans must not overlap, but adjacent spans are allowed and edit
+order does not affect the result.
+
+CRLF and LF match each other; lone CR remains ordinary text. Unmatched characters are preserved.
+Replacement CRLF/LF terminators follow a uniformly CRLF or LF matched span. For a mixed span or a
+span without a terminator, they follow the original line containing the match start, falling back
+to CRLF when that line is unterminated. Empty replacements, including deletion of the whole scope,
+reach the existing importer, which may refuse the resulting document. Replacements cannot contain
+bundle delimiter lines, including malformed `--- FILE:` candidates, or introduce one by joining
+text across an edit boundary. A delimiter prefix already present at an original source line start
+may remain, including when its suffix changes.
+
+A normal workflow is:
+
+1. Read the block with `plc_read` using `get_block_content`, the exact `blockPath` and chosen format,
+   without `withDependencies`. Inspect the returned content and retain its non-null `contentHash`.
+2. Preview with `plc_write` and `dryRun:true`. For example, for an eligible SCL block, substitute the
+   hash from that source read in this request:
+
+   ```json
+   {
+     "operations": [{
+       "operationId": "raise-limit",
+       "operation": "patch_block_logic",
+       "blockPath": "PLC/Control",
+       "format": "source",
+       "expectedContentHash": "<contentHash from the source read>",
+       "edits": [{"oldText": "LIMIT := 10;", "newText": "LIMIT := 20;"}]
+     }],
+     "dryRun": true
+   }
+   ```
+
+3. Inspect the guards and `effects[].contentDiff`. Apply by resending the same small edit request
+   with `dryRun:false`. A preview supplies no reusable token; each call exports and resolves afresh,
+   and a changed base requires a new read and review.
+4. Inspect the item outcome, separate compile result and verification. Use the returned
+   verification `contentHash` or a fresh `plc_read` hash for a later write; never hash the patched
+   candidate yourself.
+
+For actual apply, a hash, anchor or overlap preparation refusal is a failed item in an
+`applied` batch (`success:false`, root `error:null`, MCP `isError:false`), including when it is the
+first item. It sends no mutation, stops the call and leaves any earlier items applied. Preview
+resolution failures still reject the descriptive plan. The existing pure request check refuses
+creating a block then replacing or patching its content in the same call; an alias-equivalent
+earlier creation found during execution is refused at that item. A `withDependencies` source
+read supplies no writable hash. A valid hash obtained with a larger response budget is not
+invalidated merely because the current response budget would omit that export.
 
 ### Guards
 
-Guards are evaluated for every item before the first mutation. Block guards stop the call in every
-mode (a dry run lists them and still returns `preview`); info guards become warnings.
+Descriptive guards are evaluated for preview. Actual apply does not collect old values, content
+diffs, deletion counts/references or overlap inventories merely to describe consequences. It retains
+request/access/binding checks, fresh selected-target/owner resolution, supported representation and
+whole-export hashes, plus the demonstrated tag-rename postcondition. Unreadability that prevents
+selected-target uniqueness still fails; an unrelated descriptive getter does not veto apply.
 
-| Guard | Severity | Fires when |
+| Preview guard | Severity | Fires when |
 |---|---|---|
-| `plc_state_unverifiable` | block | Evidence relevant to the target is incomplete or unreadable. An incomplete root inventory fires it for every item, and so does updating or deleting a constant whose value is unreadable. Unreadable evidence is never treated as empty. |
-| `plc_name_collision` | block | A new or renamed tag, constant, block, group or table collides with an existing or in-call object. Tag and constant names are compared case-insensitively across tags, user constants and blocks in the PLC's CPU namespace; table names across the PLC's whole tag-table hierarchy. |
-| `plc_block_exists` | block | `create_block` targets an existing block; existing blocks are never overwritten. |
-| `plc_ob_singleton_exists` | block | `create_block` creates an OB of a singleton event class and the PLC already holds that class's OB number, or an earlier item in the same call creates it. The message names the class, the number and the existing block. |
-| `plc_default_tag_table` | block | `delete_tag_table` targets the default tag table. |
-| `plc_attribute_unreadable` | block | `update_tag` requests an external-access flag that is unreadable on the current tag. |
+| `plc_state_unverifiable` | block | The preview cannot establish its inventory, target, old-value, deletion or export evidence. Unreadable evidence is never treated as empty. |
 | `plc_deletes_block` | info | `delete_block` removes the block and its content. |
-| `plc_deletes_group_contents` | info | `delete_block_group` removes every block and group inside it; the effect lists them. |
+| `plc_deletes_group_contents` | info | `delete_block_group` removes every block and group inside it; the preview effect lists them. |
 | `plc_deletes_table_contents` | info | `delete_tag_table` removes its tags and user constants. |
 | `plc_address_overlap` | info | The requested logical address is already used by another tag; TIA Portal allows the overlap. |
+| `plc_ob_singleton_number_held` | info | `create_block` targets a singleton OB event class whose number an existing or earlier in-call OB holds. Portal accepts the creation; only a whole-PLC `compile_check` reports the multiplicity error. |
+
+These descriptive guards do not appear on actual apply. The shared partial-write warning remains
+when an ordered call stops after possible mutation. The worker no longer requires a readable old
+constant value or a readable descendant-consequence inventory before setting/deleting the selected
+object. See [ADR-0023](../adr/0023-direct-plc-apply-with-execution-evidence.md).
+
+Linked FB/FC/PLC UDT content replacement, including resolved patches, and InWork block or nested-group
+deletion reach native import, generation or deletion after the ordinary target, owner and hash checks.
+Portal can explicitly refuse the operation, including through a modal dialog (`0026:000074`) that
+raises no Openness `Confirmation` event. Whether the native call waits for that dialog to be
+acknowledged is unverified: an unattended call may hold until the worker request timeout, which
+restarts the worker and invalidates the binding (see [IMPROVEMENT_LOG](../IMPROVEMENT_LOG.md)). A successful
+committed-instance replacement can remove library linkage. Use the
+[Library type-version workflow](LIBRARY_OPERATIONS_SUMMARY.md) with `create_type_version` when the
+intent is a managed version change. Optional descriptive preview remains available; actual apply
+retains update-only targeting, patch admission, cleanup and existing fatal-error classification.
+
+The host and worker singleton-OB vetoes are removed. The
+[October 8 native spike](../superpowers/acceptance/reports/2026-10-08-ob-creation-spike.md) T4b used
+`ImportOptions.None`, explicit number 82 and no `AutoNumber`: duplicate `DiagnosticErrorInterrupt`
+creation succeeded, then full PLC compile explicitly rejected multiplicity. That is neither a crash
+nor silent failure to perform creation and does not justify a veto under
+[ADR-0021](../adr/0021-native-evidence-before-write-guards.md). October 9 L4 and October 26 L6
+were host refusals; they did not qualify native duplicate creation. Other event classes remain
+outside that exact native evidence. A preview number is not a reservation, and Portal's returned
+number is authoritative.
+
+The guards `plc_name_collision`, `plc_block_exists`, `plc_default_tag_table` and
+`plc_attribute_unreadable` were removed with write contract `2.0`. Deleting the default tag table
+is now Portal's rejection: `engineering_rejected` with "The operation is not valid because of the
+current status of object" (the message does not say "default"). An unreadable external-access flag
+on `update_tag` is no longer a guard; the request reaches Portal.
+
+### Failures from TIA Portal
+
+When a Siemens exception reaches the shared `WorkerExecution` classifier, the item carries its
+typed category and native evidence. Classification uses the exception type, never parsed message text:
+
+- `engineering_rejected`: an `EngineeringTargetInvocationException` reaches the shared classifier
+  from a mutation worker method (for example, a duplicate tag/table/group or a deletion Portal refuses).
+  Classification covers the whole method, including connection, identity and target checks before a
+  native write; it does not prove a setter or create was reached. The failure carries `engineeringError`.
+- `worker_operation_failed`: any other Siemens `EngineeringException` reaching that classifier,
+  with `engineeringError`. Block-content import/generation instead locally translates recoverable
+  native failures, including target-invocation exceptions, to this category with a typed partial outcome
+  and sanitized diagnostics but no `engineeringError`. Native type-content `Import`/`Generate`
+  exceptions use shared classification; later type verification has a separate failure path.
+- Reads never produce `engineering_rejected`. Preview planning failures retain their read category
+  at the call level; an expected actual preparation refusal is projected as that ordered item's failure.
+- `portal_lost` wins over both: if the Portal attachment was disposed during the item, the category
+  is `portal_lost` with no `engineeringError`, and the binding and cursors are invalidated.
+
+Type-content postcondition verification retains its existing ordering: compile the whole selected PLC,
+then re-export only after compile success. Later compile errors/exceptions and re-export exceptions are
+caught as failing evidence, and `Verify` reports `postcondition_failed`. This is separate from the
+classification of native `Import`/`Generate` exceptions.
+
+`engineeringError` is `{ "type", "message", "inner": [ { "type", "message" } ] }`: the exception type
+name, its message verbatim, and the inner-exception chain outermost first (`inner` is always an
+array, empty when there is no inner exception). The contract bounds a message at 4,000 characters
+and the chain at 8 entries; longer text is cut without a marker. The member is conditional: absent
+on failures that did not come from Siemens and on host-side rejections. Messages are in the Portal
+UI language, so callers must not parse them; the live run used an English UI. Captured example,
+`create_tag` with a name the table already holds (item 1 of 1; the call is `phase:"applied"`,
+`success:false`, `error:null`, `isError:false`):
+
+```json
+{
+  "operationId": "l1-01",
+  "operation": "create_tag",
+  "status": "failed",
+  "failure": {
+    "category": "engineering_rejected",
+    "message": "TIA Portal rejected the operation: Error when calling method 'Create' of type 'Siemens.Engineering.SW.Tags.PlcTagComposition'.\r\n\r\nAn attempt was made to create an object that already exists.",
+    "engineeringError": {
+      "inner": [],
+      "message": "Error when calling method 'Create' of type 'Siemens.Engineering.SW.Tags.PlcTagComposition'.\r\n\r\nAn attempt was made to create an object that already exists.",
+      "type": "EngineeringTargetInvocationException"
+    }
+  }
+}
+```
+
+Other live captures have the same shape and `inner:[]`: a duplicate tag table
+(`PlcTagTableComposition`), a duplicate block group (`PlcBlockUserGroupComposition`), a duplicate
+block (`create_block` is an XML import, so the message mentions `Import` of
+`PlcBlockComposition`, a line and a position) and deleting the default tag table. When item N of M
+is rejected, items before N are `applied`, item N is `engineering_rejected`, later items are
+`skipped` with `earlierOperationFailed`, and nothing is rolled back. See the
+[live cases](https://github.com/Czarnak/tia-portal-mcp/blob/docs-archive-2026-10-30/docs/superpowers/acceptance/reports/inputs/2026-10-26-plc-write-native-rejections-live-cases.md).
+
+[Additional probes](../superpowers/acceptance/reports/inputs/2026-10-26-plc-write-collision-namespace-probes.md) demonstrated four more native rejection directions on one disposable project: creating a tag in a second table against an existing tag name, creating a user constant against that tag name, creating a tag against an existing FC name, and creating a table in an existing child folder against an existing root-table name. The reverse cross-kind directions, cross-group block duplicates and arbitrary folder layouts remain unverified. The source tag and empty tables were checked after the probes; the FC remained readable, without a before/after hash comparison. Cleanup restored the observed inventories and typed tree; unsaved edit history remained.
+
+Portal does not throw for every collision. A rename through `update_tag` to a name another tag in
+the table holds is silently ignored. The worker applies the rename first, reads `Name` back and, if
+Portal kept the old name, fails the item `postcondition_failed` before any other property is
+applied ("No other property was changed"). Review identified a separate unsupported-flag risk, not exercised live: an
+`update_tag` that requests an external-access flag the tag cannot take fails mid-update, after a
+rename or data-type change in the same item has already applied; there is no rollback.
 
 ### Execution, verification and audit
 
@@ -241,44 +466,167 @@ Binding-gate failures preserve their original category, including `worker_timeou
 `portal_lost` and `protocol_error`, in the top-level error and audit. A gate denial stops before planning
 or mutation; a missing, mismatched or changed binding is `binding_conflict`.
 
-Items run sequentially. Later items may use objects created earlier in the same call; they carry
-`dependsOn` and are re-planned just before their own mutation. The first failure stops the call and
-later items are `skipped`. There is no rollback or automatic replay: re-read affected objects with
-`plc_read` before retrying. Phases are `preview`, `applied`, `blocked` and `error`; `isError` is true
-only for a rejection before anything ran, and a call that ran and failed returns `success:false` with
-`error:null`. Verification re-reads every attempted item; an item whose object a later item changed
-again is reported `superseded`. Budgets are 60,000 characters per value and 180,000 per document by default;
-whole values are omitted, never cut. Every entered call appends one audit v2 record to
-`writes-yyyy-MM-dd.jsonl`, with confirmation `none` in read-write and `policy` in full.
+Items prepare and run sequentially against current state. Later items can use earlier creations
+without simulated state or dependency replanning. Missing or ambiguous targets and stale content
+fail the current item; a missing create parent fails when that item resolves or invokes Portal.
+The first failure stops the call and later items are `skipped`. Raw request-shape, access and
+initial binding denials still reject before ordered execution. Actual current-state preparation
+refusals return `phase:applied`, `success:false`, root `error:null` and MCP `isError:false`, even
+when no native mutation began. There is no rollback or automatic replay.
+
+Verification and supersession use internal typed execution identity, not preview effects. Existing
+targets use current resolved owners/paths; creates use the native returned object/name and rename
+uses its actual Name read-back, retaining before/after aliases. Mutation evidence starts at `none`
+and becomes `possible` before the first mutating native boundary, including temporary-source
+registration; cleanup does not reset it. A successful no-op can remain `none`. Sent/unknown
+transport results without usable evidence remain possible changes. A confirmed no-mutation
+refusal cannot supersede earlier success; possible partial mutation can, regardless of its error
+category. This internal evidence adds no public result member or inspection RPC. The host
+requires worker capability `plc-write-execution-evidence-v1` before it sends engineering requests,
+so an older worker without this evidence is rejected during the handshake instead of mutating.
+
+Read affected objects before retrying. Phases remain `preview`, `applied`, `blocked` and `error`;
+`isError` is true for canonical `error`/`blocked` rejections. Effective default delivery budgets are
+60,000 characters per value and 180,000 per document; whole values are omitted, never cut for
+execution. Every entered call appends one audit v2 record with actual item statuses and confirmation
+`none` in read-write or `policy` in full.
+
+The response includes the required `compilationMode` and `sharedCompilations` members described
+above, with explicit nulls where no shared results apply. Each shared compile report is a separate
+omittable value: it is dropped whole after content diffs and before verification checks. Its
+omission points to `compile_check` for fresh evidence. As with other delivery omissions, this can
+make root `success:false` while item status, verification and returned content hashes stay intact.
+
+Verification (write contract `3.0`; `plc_read` stays `1.0`) reads back only content:
+
+- `trusted`: a completed non-content item. The Openness call returned without rejection and nothing
+  was read back. The `exists`, `absent`, `values` and `observed` checks of contract `1.0` are gone.
+- `contentHash`: a completed `update_block_logic`/`patch_block_logic`/`update_type_content` item is re-exported and its
+  hash reported (`contentHash` and `actual`). A failed content item whose execution evidence shows a
+  possible mutation also reports the current hash, since a failed import may have committed. A refusal
+  confirmed before any native mutation receives no content read-back: a host preparation refusal, and
+  also a worker refusal such as a stale `expectedContentHash` (`state_changed`) or a declared-name
+  mismatch. Take a fresh hash from `plc_read` before retrying such an item.
+- `superseded`: an item whose object a later item changed or may have changed; only a later completed item or content check provides final
+  state. Valid canonical execution targets match their actual owner/path. If identity is unavailable
+  after uncertain dispatch, short-path (`PLC/Name`) targets retain conservative same-name/subtree
+  matching within eligible owners. Superseded content gets no content check. If the later item failed
+  without verification, final state is uncertain; inspect it with `plc_read`.
+- A failed non-content item has no verification entry (nothing to verify). Inspect the object with
+  `plc_read` before retrying.
+
+The verification `contentHash` equals the next complete same-format `plc_read` hash and can be
+used as the next `expectedContentHash`. It cannot be computed from the submitted content: the export
+carries a generated id, and four identical `update_block_logic` writes gave four different hashes.
+Take it from the verification or a fresh read.
+
+When a content item has a nonempty fresh export, its verification entry can also carry optional
+`readBack` evidence comparing submitted execution content with observed content. For a patch this
+is the full resolved candidate, with its resolved format. Failed content attempts can carry the
+same observation while retaining their original failed status. Successful superseded items,
+non-content items, previews, skipped or denied items, and empty or failed exports omit `readBack`.
+The comparison uses the existing verification export after any shared compilation; it adds no
+export or compile call. A mismatch alone changes neither item success nor verification success,
+`expected`, `actual`, or `contentHash`. Differences can include compilation effects and do not
+establish their cause, semantic equivalence, or import success.
+
+The `readBack` object has these required members when present:
+
+| Member | Meaning |
+|---|---|
+| `comparisonScope` | `xmlDocument` for selected XML documents; `wholeText` for source, multiple-document submissions and selection fallbacks. Raw XML and single-XML-document bundles compare with the observed XML member, excluding companions and separators. |
+| `rawTextEqual` | Exact ordinal equality of the selected texts. |
+| `normalizedLinesEqual` | Equality after converting CRLF and lone CR to LF only; whitespace and XML remain otherwise unchanged. Both equality flags describe the selected scope. |
+| `lineEndingOnly` | Raw unequal and newline-normalized equal. |
+| `submitted`, `observed` | Each side has diagnostic `sha256`, raw `characterCount`, raw `lineCount`, and a bounded `excerpt`. These side hashes cover selected text and cannot be used as concurrency hashes. |
+| `submittedChangedSpanLineCount`, `observedChangedSpanLineCount` | Counts from first to last changed line after removing a common prefix and suffix, including unchanged intervening lines; these are not counts of unequal lines or an edit script. |
+| `budgetExhausted` | The common excerpt allowance was exhausted when the evidence was built. Inspect excerpt omission counts; equal text can report true after earlier exhaustion with zero omitted lines and characters. |
+| `omission` | Explicit null normally; delivery omission metadata when retained comparison excerpts were removed to fit encoded response limits. |
+
+One call-owned generation allowance bounds preview diffs or actual read-back: 40 excerpt lines
+and 8,192 raw excerpt characters per side, 512 characters per displayed line, and 320 excerpt
+lines and 32,768 raw excerpt characters across the call. Actual apply spends none on descriptive
+planning or replanning. Spent allowance is not refunded when evidence is
+replaced or omitted. Generation truncation retains flags, side hashes and counts, recording
+excerpt omission counts and `budgetExhausted`; it does not itself fail execution or verification.
+
+Encoded delivery limits are separate and use the effective item/document budgets. Diagnostics
+yield in this order: preview content diffs, shared compile reports, failed import outcomes,
+read-back excerpts, whole read-back comparisons, aggregate verification checks, effects, then the
+existing batch fallback. Removal of excerpts records `readBack.omission`; removal of a whole
+comparison records `verification.omission`, retaining operations, `actual` and `contentHash` while
+the compact checks fit. These delivery omissions can make root `success:false` without changing
+batch item statuses or `verification.success`. The canonical delivered response and audit carry
+the same omissions; inspect affected objects before deciding on another write.
+
+A [scoped V21 qualification](../superpowers/acceptance/reports/2026-11-27-issue-223-readback-diff-live-verification.md)
+observed the `LReal` to `Real` round-trip, resolved XML/source patches and an equal-source control,
+with independent exports confirming comparison fields and reusable whole-export hashes.
+
+Audit `requestedOperations` retains the public patch and its edits. An attempted patch additionally
+records the exact full normalized `update_block_logic` input in `items[].resolvedOperation`, including
+`content`, explicit format, selector and original hash. This is the input selected for that mutation
+attempt, even if the worker rejects it, transport fails or dispatch is reported `NotSent`; it does
+not prove dispatch or application. The conditional field is absent for previews, host
+preparation refusals before invocation and skipped items. Audit v2 retains the full candidate independently
+of public-response budgets; inspect dispatch and outcome evidence separately.
 
 ### Known limits
 
-- The address-overlap check is an exact string match (`%MW0` and `%M0.0` are not detected as
-  overlapping), at info severity.
-- Two content updates of the same block in one call cannot both plan.
-- Tags created earlier in the same call are assumed to have all external-access flags true for
-  planning.
-- With an incomplete inventory, a selector miss is `plc_state_unverifiable` (block), not
-  `target_not_found`.
-- Blocks inside software units are counted in the CPU namespace, so a tag named like an unpublished
-  unit block is blocked as `plc_name_collision`. This fails closed; see the
-  [improvement log](../IMPROVEMENT_LOG.md).
+- Interface changes can require explicit updates to dependent callers; shared compilation does not
+  repair callers, and Portal may rewrite their content. Re-read callers when repairing compiler errors.
+- Compile groups use parsed selectors rather than resolved PLC identity: software/device aliases can
+  compile one PLC twice, and the null selector retains the existing all-PLC scope.
+- Preview address-overlap evidence uses exact string matching (`%MW0` and `%M0.0` are not
+  detected as overlapping). Preview simulation retains its existing limitations for repeated
+  content writes and flags assumed for earlier-created tags. Apply does not use that simulation.
+- An incomplete descriptive inventory can prevent preview; it does not prevent actual apply
+  unless current selected-target or owner uniqueness itself cannot be established.
+- Duplicate tag-table names were tested within one folder and, in an additional probe, child-folder creation against an existing root name. `plc_write` cannot create
+  tag-table folders; arbitrary pairs of child folders were not exercised.
+- Review identified, without live exercise, that an `update_tag` requesting an unsupported external-access flag can fail after a rename or
+  data-type change in the same item has applied (no rollback).
+- Duplicate singleton behavior is scoped to the October 8 OB82 native probe and guarded-tool refusals;
+  it is not an exhaustive guarantee for every event class (see the native-evidence note above).
+- The [independent native library-instance matrix](../superpowers/acceptance/reports/2026-11-28-plc-native-write-behavior.md)
+  records scoped standalone XML/source replacements and deletions: requested changes, including
+  successful committed unlinking, or explicit native refusal. It found no crash or silent requested-operation
+  nonperformance. The earlier [guard report](../superpowers/acceptance/reports/2026-11-28-plc-library-instance-guards-verification.md)
+  remains historical evidence of preemptive planner refusals, not native execution. The
+  [PR1 candidate report](../superpowers/acceptance/reports/2026-11-28-plc-native-authority-candidate-verification.md)
+  qualifies its recorded source and scope; it does not qualify the later direct-apply execution path.
+  Graphical languages, SimaticSD, edited InWork variants, local sessions,
+  races and fatal paths remain outside that native matrix; being unqualified does not itself justify a guard.
+- Block-content imports (`update_block_logic`, also used by patches) retain recoverable import/generation
+  failures as `worker_operation_failed` with a typed partial outcome and sanitized diagnostics, without
+  `engineeringError`. Native `Import`/`Generate` exceptions from type-content imports (`update_type_content`)
+  reach shared classification. Its later whole-PLC compile/re-export verification can instead report
+  `postcondition_failed`, as described [above](#failures-from-tia-portal). The known block/type
+  import-observation catches that can hide fatal Portal loss remain an open improvement-log follow-up.
+  Typed execution evidence preserves already-classified fatal paths; it does not repair or qualify
+  every such catch. Broader block-import error enrichment also remains outside this change.
 - Created OBs use TIA Portal defaults: no event parameters (cyclic time, phase offset, priority,
   time-of-day schedule, hardware-interrupt triggers) and no renumbering of existing blocks. See the
   [improvement log](../IMPROVEMENT_LOG.md).
 - `SynchronousCycle` is not offered: it does not compile until an isochronous IO system is assigned,
   which no tool here configures. Motion Control, redundancy and ProDiag OBs are created by TIA Portal.
 - A multi-instance OB number can differ from the plan if another OB takes it in between; the result
-  `number` is authoritative. A singleton number taken in between fails the item with `state_changed`.
+  `number` is authoritative. An occupied singleton base number is passed to native creation;
+  block-only compilation is not a duplicate-multiplicity check. Preview informs with
+  `plc_ob_singleton_number_held`; apply adds a static `compile_check` warning to each completed
+  singleton OB creation.
 
 ## Tag safety acceptance boundary
 
-`plc_write` replaced the token-bound tag safety snapshots. Tag, table and constant writes now plan
-against one tag inventory per call and fire the guards above: name collisions, the default tag
-table and unreadable flags or constants block; table deletion and address overlaps are info.
-Collisions and stale state found at mutation time fail the item with `state_changed`. The
-2026-10-07 [validation report](../superpowers/acceptance/reports/2026-10-07-plc-write-validation.md)
-records the offline and live acceptance of this path.
+`plc_write` replaced the token-bound tag safety snapshots. Tag, table and constant apply resolves
+only current execution targets and does not require old constant values or descriptive table
+inventories. Preview still describes deletion consequences and address overlaps. Name collisions
+and the default tag table are not guarded;
+The recorded duplicate/default-delete cases failed as `engineering_rejected`; this is scoped evidence, not a guarantee for every namespace collision. The 2026-10-07
+[validation report](../superpowers/acceptance/reports/2026-10-07-plc-write-validation.md)
+records the original offline and live acceptance of this path, and the 2026-10-26
+[native rejections report](../superpowers/acceptance/reports/2026-10-26-plc-write-native-rejections-live-verification.md)
+records the contract `2.0` change.
 
 Historical: PR 5 bound typed tag snapshots to preview/apply tokens. Its
 [live acceptance report](../superpowers/acceptance/reports/2026-09-01-pr5-tag-operation-safety-scopes-live.md)
@@ -288,9 +636,10 @@ and public `list_tag_tables` completeness changes remain deferred.
 ## Project-tree safety acceptance boundary
 
 `plc_write` replaced the token-bound project-tree safety snapshots. Block and group writes plan
-against one project-tree snapshot per involved PLC: an existing block on create blocks, deletes are
-info, and an unreadable node makes the snapshot incomplete, which blocks as `plc_state_unverifiable`
-instead of hiding a collision. The
+against a project-tree snapshot only where a guard needs it (deletes and OB creates): deletes are
+info, the recorded same-target duplicate block create failed as `engineering_rejected`, and an unreadable node makes
+the snapshot incomplete, which blocks as `plc_state_unverifiable` instead of hiding what a delete
+removes. The
 [validation report](../superpowers/acceptance/reports/2026-10-07-plc-write-validation.md) records
 the offline and live acceptance of this path.
 

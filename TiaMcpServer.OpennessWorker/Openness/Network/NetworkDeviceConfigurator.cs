@@ -1,5 +1,4 @@
 using System.Globalization;
-using System.Reflection;
 using Siemens.Engineering;
 using Siemens.Engineering.HW;
 using Siemens.Engineering.HW.Features;
@@ -12,7 +11,7 @@ namespace TiaMcpServer.OpennessWorker.Openness.Network;
 
 /// <summary>Resolves the complete node selector and all requested subnet/IO dependencies before
 /// the first scalar setter. Bare signatures forward to the same exact owner/node resolver.
-/// Completed attempts retain sparse applied and skipped maps for recovery.</summary>
+/// Rejected attempts retain the sparse applied settings for recovery.</summary>
 public static class NetworkDeviceConfigurator
 {
     public static ConfigureNetworkDeviceResultInfo Configure(
@@ -32,74 +31,98 @@ public static class NetworkDeviceConfigurator
         string? ipAddress, string? subnetMask, string? pnDeviceName, bool? pnDeviceNameAutoGeneration,
         string? subnetId, string? ioSystemSubnetId, int? ioSystemNumber)
     {
+        var deviceName = target.DeviceName!;
+        var result = new ConfigureNetworkDeviceResultInfo { DeviceName = deviceName };
+        var prepared = ResolveConfiguration(project, target, subnetId, ioSystemSubnetId, ioSystemNumber);
+        var current = RecheckConfiguration(project, target, subnetId, ioSystemSubnetId, ioSystemNumber, prepared);
+        var node = (Node)current.Node.Value;
+        NetworkWriteExecutionScope.SetNode(current.Node.Target);
+
+        ApplyNodeAttribute(node, NetworkSettingKeys.Address, ipAddress, result);
+        ApplyNodeAttribute(node, NetworkSettingKeys.SubnetMask, subnetMask, result);
+        // An explicit name is only settable once automatic generation is off; the caller opts in.
+        if (pnDeviceNameAutoGeneration is { } generated)
+            ApplyNodeAttribute(node, NetworkSettingKeys.PnDeviceNameAutoGeneration, generated, generated ? "true" : "false", result);
+        ApplyNodeAttribute(node, NetworkSettingKeys.PnDeviceName, pnDeviceName, result);
+
+        if (!string.IsNullOrWhiteSpace(subnetId))
+            ConnectSubnet(node, subnetId!, current.Subnet!, result);
+
+        if (ioSystemNumber.HasValue)
+            ConnectIoSystem(current.IoConnector!, current.IoSystem!, ioSystemNumber.Value, result);
+
+        if (result.AppliedSettings.Count == 0)
+            result.Messages.Add("No network settings were provided.");
+
+        return result;
+    }
+
+    private static ConfigurationSelection ResolveConfiguration(ProjectBase project, NetworkObjectSelectorInfo target,
+        string? subnetId, string? ioSystemSubnetId, int? ioSystemNumber)
+    {
         var selection = NetworkObjectSelectorResolver.ResolveNode(project, target);
         if (!selection.Success) throw new WorkerOperationException(selection.FailureCategory!, selection.Error!);
         var resolved = selection.Resolved!;
-        var deviceName = target.DeviceName!;
-        var result = new ConfigureNetworkDeviceResultInfo { DeviceName = deviceName };
-        var networkInterface = resolved.OwningInterface!;
-        var node = (Node)resolved.Value;
+        var subnet = string.IsNullOrWhiteSpace(subnetId) ? null : NetworkSubnetSelection.Resolve(project, subnetId!);
+        if (ioSystemNumber is not { } number)
+            return new ConfigurationSelection(resolved, subnet, null, null);
 
-        // Prove dependency selection before the first setter. An invalid IO selector is denied
-        // even if a later subnet connection might have failed and made that IO attach a skip.
-        var subnetRequested = !string.IsNullOrWhiteSpace(subnetId);
-        Subnet? connectedSubnet = null;
-        object? ioSystem = null;
-        IoConnector? ioConnector = null;
+        subnet ??= NetworkSubnetSelection.Resolve(project, RequireIoSystemSubnetId(ioSystemSubnetId, target.DeviceName!));
+        var ioSystem = FindExactlyOneIoSystem(subnet, number);
+        var ioConnector = resolved.OwningInterface!.IoConnectors.Cast<IoConnector>().FirstOrDefault();
+        if (ioConnector is null)
+        {
+            throw new WorkerOperationException(WorkerFailureCategories.TargetNotFound,
+                $"Device '{target.DeviceName}': the selected network interface exposes no IO connector, so ioSystem cannot be attached. No configuration was attempted.");
+        }
+
+        return new ConfigurationSelection(resolved, subnet, ioSystem, ioConnector);
+    }
+
+    private static ConfigurationSelection RecheckConfiguration(ProjectBase project, NetworkObjectSelectorInfo target,
+        string? subnetId, string? ioSystemSubnetId, int? ioSystemNumber, ConfigurationSelection prepared)
+    {
+        ConfigurationSelection current;
         try
         {
-            if (subnetRequested) connectedSubnet = FindExactlyOneSubnet(project, subnetId!);
-            if (ioSystemNumber.HasValue)
-            {
-                var ioSystemSubnet = connectedSubnet ?? FindExactlyOneSubnet(
-                    project, RequireIoSystemSubnetId(ioSystemSubnetId, deviceName));
-                ioSystem = FindExactlyOneIoSystem(ioSystemSubnet, ioSystemNumber.Value);
-                // Preserve selector-before-connector ordering. A normal empty collection is a
-                // supported skip; a failed collection read must not masquerade as that skip.
-                ioConnector = networkInterface.IoConnectors.Cast<IoConnector>().FirstOrDefault();
-            }
+            // Reapply the original selector (including bare uniqueness or legacy index constraints),
+            // then compare its resolved owner path and native handles with the prepared selection.
+            current = ResolveConfiguration(project, target, subnetId, ioSystemSubnetId, ioSystemNumber);
         }
-        catch (EngineeringException)
+        catch (WorkerOperationException exception)
         {
-            throw new WorkerOperationException(WorkerFailureCategories.WorkerOperationFailed,
-                "Requested network dependency discovery was unreadable. No configuration was attempted.");
+            throw new WorkerOperationException(WorkerFailureCategories.PostconditionFailed,
+                $"Network configuration target changed before the first setting: {exception.Message}");
         }
 
-        ApplyNodeAttribute(node, "Address", ipAddress, result);
-        ApplyNodeAttribute(node, "SubnetMask", subnetMask, result);
-        // An explicit name is only settable once automatic generation is off; the caller opts in.
-        if (pnDeviceNameAutoGeneration is { } generated)
-            ApplyNodeAttribute(node, "PnDeviceNameAutoGeneration", generated, generated ? "true" : "false", result);
-        ApplyNodeAttribute(node, "PnDeviceName", pnDeviceName, result);
-
-        var subnetConnected = false;
-        if (subnetRequested)
+        if (!NetworkConfigurationTargetBinding.MatchesObservedNode(prepared.Node.Target, current.Node.Target)
+            || !object.Equals(prepared.Node.Value, current.Node.Value)
+            || !object.Equals(prepared.Node.OwningInterface, current.Node.OwningInterface)
+            || !object.Equals(prepared.Subnet, current.Subnet)
+            || !object.Equals(prepared.IoSystem, current.IoSystem)
+            || !object.Equals(prepared.IoConnector, current.IoConnector))
         {
-            subnetConnected = ConnectSubnet(node, subnetId!, connectedSubnet!, result);
+            throw new WorkerOperationException(WorkerFailureCategories.PostconditionFailed,
+                "The node, its interface owner, or a connection target changed before the first setting. No configuration was attempted.");
         }
 
-        if (ioSystemNumber.HasValue)
+        return current;
+    }
+
+    private sealed class ConfigurationSelection
+    {
+        public ConfigurationSelection(ResolvedNetworkObject node, Subnet? subnet, IoSystem? ioSystem, IoConnector? ioConnector)
         {
-            var skip = NetworkPostconditionChecks.IoSystemSkipReason(subnetRequested, subnetConnected, ioConnector is not null);
-            if (skip is not null)
-            {
-                result.SkippedSettings["IoSystem"] = skip;
-            }
-            else
-            {
-                ConnectIoSystem(ioConnector!, ioSystem!, ioSystemNumber.Value, result);
-            }
+            Node = node;
+            Subnet = subnet;
+            IoSystem = ioSystem;
+            IoConnector = ioConnector;
         }
 
-        if (result.AppliedSettings.Count == 0 && result.SkippedSettings.Count == 0)
-        {
-            result.Messages.Add("No network settings were provided.");
-        }
-
-        // Return completed attempts even when every requested setting was skipped. The host
-        // classifies skips as failures while retaining these sparse maps for recovery. Program
-        // attaches immediate applied-setting verification before serializing this result.
-        return result;
+        public ResolvedNetworkObject Node { get; }
+        public Subnet? Subnet { get; }
+        public IoSystem? IoSystem { get; }
+        public IoConnector? IoConnector { get; }
     }
 
     private static string RequireIoSystemSubnetId(string? ioSystemSubnetId, string deviceName)
@@ -134,19 +157,20 @@ public static class NetworkDeviceConfigurator
     {
         try
         {
+            NetworkWriteExecutionScope.MarkPossible();
             ((IEngineeringObject)node).SetAttribute(attributeName, value);
             result.AppliedSettings[attributeName] = reported;
         }
         catch (EngineeringException ex)
         {
-            result.SkippedSettings[attributeName] = ex.Message;
+            var category = WorkerExecution.Classify(ex, true);
+            throw new WorkerOperationException(category, WorkerExecution.FailureMessage(ex, category),
+                engineeringError: WorkerExecution.Describe(ex), configureNetworkDeviceOutcome: result);
         }
     }
 
-    /// <summary>Performs the connect action against an already-resolved subnet. Returns whether the
-    /// action itself succeeded, so a caller can decide whether a dependent IO-system attach is safe
-    /// to attempt.</summary>
-    private static bool ConnectSubnet(
+    /// <summary>Performs the connect action against an already-resolved subnet.</summary>
+    private static void ConnectSubnet(
         Node node,
         string subnetId,
         Subnet subnet,
@@ -154,90 +178,35 @@ public static class NetworkDeviceConfigurator
     {
         try
         {
-            // UNVERIFIED SDK CALL: V21 subnet connection API may be Node.ConnectToSubnet(Subnet) or equivalent.
-            InvokeFirstAvailable(node, new[] { "ConnectToSubnet", "Connect" }, subnet);
-            result.AppliedSettings["Subnet"] = subnetId;
-            return true;
+            NetworkWriteExecutionScope.MarkPossible();
+            node.ConnectToSubnet(subnet);
+            result.AppliedSettings[NetworkSettingKeys.Subnet] = subnetId;
         }
         catch (EngineeringException ex)
         {
-            result.SkippedSettings["Subnet"] = ex.Message;
+            var category = WorkerExecution.Classify(ex, true);
+            throw new WorkerOperationException(category, WorkerExecution.FailureMessage(ex, category),
+                engineeringError: WorkerExecution.Describe(ex), configureNetworkDeviceOutcome: result);
         }
-        catch (InvalidOperationException ex)
-        {
-            result.SkippedSettings["Subnet"] = ex.Message;
-        }
-        catch (TargetInvocationException ex) when (ex.InnerException is EngineeringException engineeringException)
-        {
-            result.SkippedSettings["Subnet"] = engineeringException.Message;
-        }
-
-        return false;
-    }
-
-    /// <summary>
-    /// Matches exactly one subnet by its own identity attribute rather than its display name, read
-    /// the same property-then-attribute way <c>HardwareConfigReader</c> reads it (subnetId is a
-    /// dynamic Openness attribute, not a CLR property). Zero or multiple matches fail closed.
-    /// </summary>
-    private static Subnet FindExactlyOneSubnet(ProjectBase project, string subnetId)
-    {
-        Subnet? match = null;
-        var count = 0;
-        var unreadable = false;
-        foreach (Subnet candidate in project.Subnets)
-        {
-            var candidateId = OpennessReflection.ReadPropertyOrAttribute(candidate, "SubnetId");
-            if (string.IsNullOrWhiteSpace(candidateId)) unreadable = true;
-            if (!IdentitiesMatch(candidateId, subnetId))
-            {
-                continue;
-            }
-
-            count++;
-            if (count == 1)
-            {
-                match = candidate;
-            }
-        }
-
-        var failure = NetworkPostconditionChecks.ClassifyDependencySelection(count, !unreadable);
-        if (failure is null)
-        {
-            return match!;
-        }
-
-        throw new WorkerOperationException(
-            failure,
-            unreadable ? "Subnet identity discovery was unreadable. No configuration was attempted."
-                : count > 1
-                ? $"Multiple subnets report subnetId '{subnetId}'; subnetId must select exactly one subnet."
-                : $"No subnet with subnetId '{subnetId}' was found.");
     }
 
     private static void ConnectIoSystem(
         IoConnector ioConnector,
-        object ioSystem,
+        IoSystem ioSystem,
         int ioSystemNumber,
         ConfigureNetworkDeviceResultInfo result)
     {
         try
         {
-            // UNVERIFIED SDK CALL: V21 IO connector attachment may be ConnectToIoSystem(IoSystem) or equivalent.
-            InvokeFirstAvailable(ioConnector, new[] { "ConnectToIoSystem", "Connect" }, ioSystem);
-            result.AppliedSettings["IoSystem"] = ioSystemNumber.ToString(CultureInfo.InvariantCulture);
+            NetworkWriteExecutionScope.MarkPossible();
+            ioConnector.ConnectToIoSystem(ioSystem);
+            result.AppliedSettings[NetworkSettingKeys.IoSystem] = ioSystemNumber.ToString(CultureInfo.InvariantCulture);
         }
         catch (EngineeringException ex)
         {
-            result.SkippedSettings["IoSystem"] = ex.Message;
-        }
-        catch (InvalidOperationException ex)
-        {
-            result.SkippedSettings["IoSystem"] = ex.Message;
-        }
-        catch (TargetInvocationException ex) when (ex.InnerException is EngineeringException engineeringException)
-        {
-            result.SkippedSettings["IoSystem"] = engineeringException.Message;
+            var category = WorkerExecution.Classify(ex, true);
+            throw new WorkerOperationException(category, WorkerExecution.FailureMessage(ex, category),
+                engineeringError: WorkerExecution.Describe(ex), configureNetworkDeviceOutcome: result);
         }
     }
 
@@ -245,14 +214,14 @@ public static class NetworkDeviceConfigurator
     /// Matches exactly one IO system by its modeled number within the already-resolved owning
     /// subnet. Zero or multiple matches fail closed.
     /// </summary>
-    private static object FindExactlyOneIoSystem(Subnet subnet, int number)
+    private static IoSystem FindExactlyOneIoSystem(Subnet subnet, int number)
     {
-        object? match = null;
+        IoSystem? match = null;
         var count = 0;
         var unreadable = false;
         foreach (IoSystem candidate in subnet.IoSystems)
         {
-            var candidateNumber = ReadIntPropertyOrAttribute(candidate, "Number");
+            var candidateNumber = ReadIoSystemNumber(candidate);
             if (candidateNumber is null || candidateNumber < 0) unreadable = true;
             if (candidateNumber != number)
             {
@@ -266,7 +235,7 @@ public static class NetworkDeviceConfigurator
             }
         }
 
-        var failure = NetworkPostconditionChecks.ClassifyDependencySelection(count, !unreadable);
+        var failure = NetworkPostconditionChecks.ClassifySelection(count, !unreadable);
         if (failure is null)
         {
             return match!;
@@ -280,55 +249,16 @@ public static class NetworkDeviceConfigurator
                 : $"No IO system with number {number} was found on the selected subnet.");
     }
 
-    private static int? ReadIntPropertyOrAttribute(object instance, string name)
+    private static int? ReadIoSystemNumber(IoSystem ioSystem)
     {
-        var value = OpennessReflection.ReadPropertyOrAttribute(instance, name);
-        if (string.IsNullOrWhiteSpace(value))
+        try
+        {
+            return ioSystem.Number;
+        }
+        catch (EngineeringException exception) when (OpennessExceptions.IsRecoverablePropertyFailure(exception))
         {
             return null;
         }
-
-        return int.TryParse(value, NumberStyles.Integer, CultureInfo.InvariantCulture, out var number)
-            ? number
-            : (int?)null;
-    }
-
-    /// <summary>
-    /// Ordinal identity comparison for node/subnet ids. A blank candidate identity (unreadable) or a
-    /// blank requested identity never matches anything — an unreadable identity must never satisfy a
-    /// write selector.
-    /// </summary>
-    private static bool IdentitiesMatch(string? candidateId, string? requestedId)
-        => !string.IsNullOrWhiteSpace(candidateId)
-            && !string.IsNullOrWhiteSpace(requestedId)
-            && string.Equals(candidateId, requestedId, StringComparison.Ordinal);
-
-    private static void InvokeFirstAvailable(object target, IEnumerable<string> methodNames, object argument)
-    {
-        foreach (var methodName in methodNames)
-        {
-            var method = target.GetType()
-                .GetMethods(BindingFlags.Instance | BindingFlags.Public)
-                .FirstOrDefault(candidate =>
-                {
-                    if (!string.Equals(candidate.Name, methodName, StringComparison.Ordinal))
-                    {
-                        return false;
-                    }
-
-                    var parameters = candidate.GetParameters();
-                    return parameters.Length == 1 && parameters[0].ParameterType.IsInstanceOfType(argument);
-                });
-
-            if (method is not null)
-            {
-                method.Invoke(target, new[] { argument });
-                return;
-            }
-        }
-
-        throw new InvalidOperationException(
-            $"No supported connection method was found on '{target.GetType().Name}'.");
     }
 
 }

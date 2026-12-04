@@ -1,5 +1,4 @@
 using ModelContextProtocol.Protocol;
-using ModelContextProtocol.Server;
 using Microsoft.Extensions.DependencyInjection;
 using TiaMcpServer.Json;
 using TiaMcpServer.Network;
@@ -49,14 +48,16 @@ public static class McpToolRegistration
                 (_, tool, message) => Standalone<CrossReferenceReport>(tool, message), closeNestedSchemas: false),
             [typeof(Vci.VciReadTools)] = builder => builder.WithClosedTools(typeof(Vci.VciReadTools),
                 (_, _, message) => Vci.VciReadTools.Error(ValidationError, message), closeNestedSchemas: true),
+            [typeof(Library.LibraryReadTools)] = builder => builder.WithClosedTools(typeof(Library.LibraryReadTools),
+                (_, _, message) => Library.LibraryReadTools.Error(ValidationError, message), closeNestedSchemas: true),
             [typeof(ProjectEngineeringTools)] = builder => builder.WithClosedTools(typeof(ProjectEngineeringTools),
                 (_, tool, message) => Standalone<CompileCheckReport>(tool, message), closeNestedSchemas: false),
             [typeof(NetworkWriteTools)] = builder => builder.WithClosedTools(typeof(NetworkWriteTools),
                 (services, _, message) => WriteRejection(new NetworkWriteDomain(Client(services)), message),
-                closeNestedSchemas: true),
+                closeNestedSchemas: true, transformSchemaNode: NetworkWriteToolRegistration.AllowNullCurrentSettings),
             [typeof(PlcWriteTools)] = builder => builder.WithClosedTools(typeof(PlcWriteTools),
                 (services, _, message) => WriteRejection(new PlcWriteDomain(Client(services)), message),
-                closeNestedSchemas: true, transformSchemaNode: PlcWriteToolRegistration.AddObEventClassEnum,
+                closeNestedSchemas: true, transformSchemaNode: PlcWriteToolRegistration.TransformSchema,
                 retiredItemMembers: PlcWriteToolRegistration.RetiredItemMembers),
             [typeof(Hmi.HmiWriteTools)] = builder => builder.WithClosedTools(typeof(Hmi.HmiWriteTools),
                 (services, _, message) => WriteRejection(new Hmi.HmiWriteDomain(Client(services)), message),
@@ -64,6 +65,9 @@ public static class McpToolRegistration
             [typeof(Vci.VciWriteTools)] = builder => builder.WithClosedTools(typeof(Vci.VciWriteTools),
                 (services, _, message) => WriteRejection(new Vci.VciWriteDomain(Client(services),
                     services.GetRequiredService<Vci.VciBreadcrumbLocation>()), message),
+                closeNestedSchemas: true),
+            [typeof(Library.LibraryWriteTools)] = builder => builder.WithClosedTools(typeof(Library.LibraryWriteTools),
+                (services, _, message) => WriteRejection(new Library.LibraryWriteDomain(Client(services)), message),
                 closeNestedSchemas: true),
             [typeof(ProjectWriteTools)] = builder => builder.WithClosedTools(typeof(ProjectWriteTools),
                 (services, tool, message) => WriteRejection(new LifecycleWriteDomain(Client(services), new LifecycleWriteItem(tool)), message),
@@ -74,12 +78,13 @@ public static class McpToolRegistration
     {
         _ = McpAccessModeNames.ToName(mode); // Reject an invalid configuration before registration.
         foreach (var type in new[] { typeof(ProjectReadTools), typeof(ProjectBindingTools), typeof(NetworkReadTools), typeof(PlcReadTools),
-                     typeof(Hmi.HmiReadTools), typeof(CrossReferences.CrossReferenceReadTools), typeof(Vci.VciReadTools) })
+                     typeof(Hmi.HmiReadTools), typeof(CrossReferences.CrossReferenceReadTools), typeof(Vci.VciReadTools),
+                     typeof(Library.LibraryReadTools) })
             builder.WithProductionTools(type);
         if (OperationPolicyCatalog.IsCapabilityAllowed(mode, OperationCapability.Compile))
             builder.WithProductionTools(typeof(ProjectEngineeringTools));
         if (OperationPolicyCatalog.IsCapabilityAllowed(mode, OperationCapability.ProjectMutation))
-            foreach (var type in new[] { typeof(NetworkWriteTools), typeof(PlcWriteTools), typeof(Hmi.HmiWriteTools), typeof(Vci.VciWriteTools) })
+            foreach (var type in new[] { typeof(NetworkWriteTools), typeof(PlcWriteTools), typeof(Hmi.HmiWriteTools), typeof(Vci.VciWriteTools), typeof(Library.LibraryWriteTools) })
                 builder.WithProductionTools(type);
         if (OperationPolicyCatalog.IsCapabilityAllowed(mode, OperationCapability.ProjectLifecycle))
             builder.WithProductionTools(typeof(ProjectWriteTools));
@@ -107,9 +112,9 @@ public static class McpToolRegistration
             WritePhases.Error, false, new WriteToolError(ValidationError, message), [], [], [], null, default))), isError: true);
 }
 
-/// <summary>The one production guard catalog: lifecycle, Network, PLC, HMI and VCI guard definitions.</summary>
+/// <summary>The one production guard catalog for every guarded write domain.</summary>
 public static class WriteGuardRegistration
 {
     public static WriteGuardCatalog ProductionCatalog()
-        => new(LifecycleWriteDomain.GuardDefinitions.Concat(NetworkGuardDefinitions.Definitions).Concat(PlcGuardDefinitions.Definitions).Concat(Hmi.HmiGuardDefinitions.Definitions).Concat(Vci.VciGuardDefinitions.Definitions));
+        => new(LifecycleWriteDomain.GuardDefinitions.Concat(NetworkGuardDefinitions.Definitions).Concat(PlcGuardDefinitions.Definitions).Concat(Hmi.HmiGuardDefinitions.Definitions).Concat(Vci.VciGuardDefinitions.Definitions).Concat(Library.LibraryGuardDefinitions.Definitions));
 }

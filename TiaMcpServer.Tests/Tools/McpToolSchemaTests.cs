@@ -12,7 +12,6 @@ using TiaMcpServer.Cursors;
 using TiaMcpServer.Network;
 using TiaMcpServer.ProjectLifecycle;
 using TiaMcpServer.ProjectTree;
-using TiaMcpServer.Safety;
 using TiaMcpServer.Safety.Pipeline;
 using TiaMcpServer.Tools;
 using TiaMcpServer.Worker;
@@ -36,7 +35,6 @@ namespace TiaMcpServer.Tests.Tools;
 /// This is why it has to inspect McpServerTool.Create(...).ProtocolTool.InputSchema - the actual
 /// generated JSON schema - rather than attributes.
 /// </summary>
-[Collection("Mcp protocol serial")]
 public class McpToolSchemaTests
 {
     private static readonly IServiceProvider Services = BuildServices();
@@ -58,8 +56,16 @@ public class McpToolSchemaTests
         var execution = new WriteExecution(new OpennessWriteBindingGate(workerClient),
             new JsonlWriteAuditSink(Path.Combine(Path.GetTempPath(), "tia-schema-" + Guid.NewGuid().ToString("N"))),
             LifecycleWriteDomain.Catalog, TimeProvider.System);
+        var hardwareCodec = new HardwarePageCursorCodec(protector);
+        var objectCodec = new NetworkObjectPageCursorCodec(protector);
+        var hardwareProjector = new HardwarePageProjector(hardwareCodec);
+        var hardwareCoordinator = new HardwarePaginationCoordinator(workerClient, hardwareCodec, hardwareProjector);
+        var objectCoordinator = new NetworkObjectPaginationCoordinator(workerClient, objectCodec);
+        var networkExecutor = new NetworkReadOperationExecutor(workerClient, hardwareCoordinator, objectCoordinator);
         return new FakeServiceProvider(binding, workerClient, coordinator, execution,
-            new TiaMcpServer.Hmi.HmiPageCursorCodec(protector));
+            protector, hardwareCodec, objectCodec, hardwareProjector, hardwareCoordinator, objectCoordinator, networkExecutor,
+            new TiaMcpServer.Hmi.HmiPageCursorCodec(protector),
+            new TiaMcpServer.Library.LibraryPageCursorCodec(protector));
     }
 
     private static string[] SchemaPropertyNames(Type toolType, string methodName)
@@ -148,12 +154,12 @@ public class McpToolSchemaTests
     /// ProjectWriteTools lives in - which, for TiaMcpServer.Tests, is the test assembly
     /// itself, since the host's tool source files are compiled directly into it (see
     /// TiaMcpServer.Tests.csproj's Compile Include entries). Counts every method on those types
-    /// carrying [McpServerTool] and asserts the exact approved surface: 19 tools total, and the
+    /// carrying [McpServerTool] and asserts the exact approved surface: 21 tools total, and the
     /// internal lifecycle probe (probe_project_status_for_lifecycle, never [McpServerTool]-decorated)
     /// absent.
     /// </summary>
     [Fact]
-    public void McpToolSurface_ExposesExactlyNineteenApprovedTools()
+    public void McpToolSurface_ExposesExactlyTwentyOneApprovedTools()
     {
         var toolTypes = typeof(ProjectWriteTools).Assembly
             .GetTypes()
@@ -185,7 +191,7 @@ public class McpToolSchemaTests
             "plc_read",
             "plc_write",
             "hmi_write",
-            "read_cross_references", "vci_read", "vci_write"
+            "read_cross_references", "vci_read", "vci_write", "library_read", "library_write"
         };
 
         Assert.Equal(expected.OrderBy(name => name), toolNames);
@@ -193,7 +199,7 @@ public class McpToolSchemaTests
     }
 
     [Fact]
-    public void McpReadOnlySurface_RemainsExactlyEightApprovedTools()
+    public void McpReadOnlySurface_RemainsExactlyNineApprovedTools()
     {
         var toolNames = new[]
         {
@@ -204,6 +210,7 @@ public class McpToolSchemaTests
             typeof(TiaMcpServer.Hmi.HmiReadTools),
             typeof(TiaMcpServer.CrossReferences.CrossReferenceReadTools),
             typeof(TiaMcpServer.Vci.VciReadTools),
+            typeof(TiaMcpServer.Library.LibraryReadTools),
         }
             .SelectMany(type => type.GetMethods(BindingFlags.Public | BindingFlags.Static | BindingFlags.Instance))
             .Select(method => method.GetCustomAttribute<McpServerToolAttribute>())
@@ -213,7 +220,7 @@ public class McpToolSchemaTests
             .ToArray();
 
         Assert.Equal(
-            new[] { "bind_project", "browse_project_tree", "get_project_status", "hmi_read", "network_read", "plc_read", "read_cross_references", "vci_read" },
+            new[] { "bind_project", "browse_project_tree", "get_project_status", "hmi_read", "library_read", "network_read", "plc_read", "read_cross_references", "vci_read" },
             toolNames);
         Assert.DoesNotContain("probe_network_object_attributes", toolNames);
     }
@@ -272,6 +279,7 @@ public class McpToolSchemaTests
     [InlineData(typeof(TiaMcpServer.Network.NetworkReadTools), "NetworkRead")]
     [InlineData(typeof(TiaMcpServer.Hmi.HmiReadTools), "HmiRead")]
     [InlineData(typeof(TiaMcpServer.Vci.VciReadTools), "VciRead")]
+    [InlineData(typeof(TiaMcpServer.Library.LibraryReadTools), "LibraryRead")]
     public void ReadBatchSchemas_ExposeOnlyOperations(Type toolType, string methodName)
     {
         var properties = SchemaPropertyNames(toolType, methodName);
@@ -460,6 +468,121 @@ public class McpToolSchemaTests
             .ToArray();
         Assert.True(open.Length == 0, "Open input schemas: " + string.Join(", ", open));
     }
+
+    [Fact]
+    public void LibraryMetadataSchemas_ExposeAuthorAndMetadataWritesAndKeepOperationsClosed()
+    {
+        var read = Tool(typeof(TiaMcpServer.Library.LibraryReadTools), "LibraryRead").ProtocolTool.InputSchema;
+        var readItem = read.GetProperty("properties").GetProperty("operations").GetProperty("items");
+        Assert.False(readItem.GetProperty("additionalProperties").GetBoolean());
+        Assert.Equal("boolean", readItem.GetProperty("properties").GetProperty("includeMetadata")
+            .GetProperty("type")[0].GetString());
+        var write = Tool(typeof(TiaMcpServer.Library.LibraryWriteTools), "LibraryWrite").ProtocolTool.InputSchema;
+        var writeItem = write.GetProperty("properties").GetProperty("operations").GetProperty("items");
+        Assert.False(writeItem.GetProperty("additionalProperties").GetBoolean());
+        var properties = writeItem.GetProperty("properties");
+        Assert.True(properties.TryGetProperty("author", out var author));
+        Assert.Contains("255 UTF-16 code units", author.GetProperty("description").GetString());
+        foreach (var name in new[] { "comments", "activateLanguages", "editingLanguage", "referenceLanguage" })
+            Assert.True(properties.TryGetProperty(name, out _), name);
+        Assert.False(properties.TryGetProperty("creationLanguage", out _));
+        Assert.False(properties.TryGetProperty("metadataChange", out _));
+    }
+
+    [Theory]
+    [InlineData(null)]
+    [InlineData("2025-11-25")]
+    public async Task PlcWrite_OutputSchema_RequiresSharedCompilationMembers(string? protocolVersion)
+    {
+        await using var harness = await McpProtocolTestHarness.StartProductionSurfaceAsync(McpAccessMode.Full,
+            clientOptions: new McpClientOptions { ProtocolVersion = protocolVersion });
+        var tools = await harness.Client.ListToolsAsync();
+        var schema = tools.Single(tool => tool.Name == "plc_write").ProtocolTool.OutputSchema!.Value;
+        var required = schema.GetProperty("required").EnumerateArray().Select(member => member.GetString()).ToArray();
+        Assert.Contains("compilationMode", required);
+        Assert.Contains("sharedCompilations", required);
+        var properties = schema.GetProperty("properties");
+        Assert.Equal("string", properties.GetProperty("compilationMode").GetProperty("type").GetString());
+        var compilations = properties.GetProperty("sharedCompilations");
+        Assert.Equal(new[] { "array", "null" }, compilations.GetProperty("type").EnumerateArray().Select(type => type.GetString()));
+        Assert.Equal(new[] { "plcName", "operationIds", "stage", "report", "failure", "omission" },
+            compilations.GetProperty("items").GetProperty("required").EnumerateArray().Select(member => member.GetString()));
+        Assert.Equal("string", compilations.GetProperty("items").GetProperty("properties").GetProperty("stage").GetProperty("type").GetString());
+
+    }
+
+    [Theory]
+    [InlineData(null)]
+    [InlineData("2025-11-25")]
+    public async Task PlcWrite_OutputSchema_DescribesOptionalReadBackEvidence(string? protocolVersion)
+    {
+        await using var harness = await McpProtocolTestHarness.StartProductionSurfaceAsync(McpAccessMode.Full,
+            clientOptions: new McpClientOptions { ProtocolVersion = protocolVersion });
+        var tools = await harness.Client.ListToolsAsync();
+        var schema = tools.Single(tool => tool.Name == "plc_write").ProtocolTool.OutputSchema!.Value;
+        var entry = schema.GetProperty("properties").GetProperty("verification")
+            .GetProperty("properties").GetProperty("operations").GetProperty("items");
+        Assert.DoesNotContain("readBack", entry.GetProperty("required").EnumerateArray()
+            .Select(member => member.GetString()));
+        var comparison = ResolveSchemaReference(schema, entry.GetProperty("properties").GetProperty("readBack"));
+        Assert.Equal(new[] { "object", "null" }, comparison.GetProperty("type")
+            .EnumerateArray().Select(type => type.GetString()));
+        Assert.Equal(new[]
+        {
+            "budgetExhausted", "comparisonScope", "lineEndingOnly", "normalizedLinesEqual", "observed",
+            "observedChangedSpanLineCount", "omission", "rawTextEqual", "submitted", "submittedChangedSpanLineCount"
+        }, comparison.GetProperty("required").EnumerateArray().Select(member => member.GetString()).Order());
+        var properties = comparison.GetProperty("properties");
+        Assert.Equal("string", properties.GetProperty("comparisonScope").GetProperty("type").GetString());
+        foreach (var name in new[] { "rawTextEqual", "normalizedLinesEqual", "lineEndingOnly", "budgetExhausted" })
+            Assert.Equal("boolean", properties.GetProperty(name).GetProperty("type").GetString());
+        foreach (var name in new[] { "submittedChangedSpanLineCount", "observedChangedSpanLineCount" })
+            Assert.Equal("integer", properties.GetProperty(name).GetProperty("type").GetString());
+        foreach (var name in new[] { "submitted", "observed" })
+        {
+            var side = ResolveSchemaReference(schema, properties.GetProperty(name));
+            Assert.Equal("object", side.GetProperty("type").GetString());
+            Assert.Equal(new[] { "characterCount", "excerpt", "lineCount", "sha256" },
+                side.GetProperty("required").EnumerateArray().Select(member => member.GetString()).Order());
+            var sideProperties = side.GetProperty("properties");
+            Assert.Equal("string", sideProperties.GetProperty("sha256").GetProperty("type").GetString());
+            Assert.Equal("integer", sideProperties.GetProperty("characterCount").GetProperty("type").GetString());
+            Assert.Equal("integer", sideProperties.GetProperty("lineCount").GetProperty("type").GetString());
+            var excerpt = ResolveSchemaReference(schema, sideProperties.GetProperty("excerpt"));
+            Assert.Equal(new[] { "budgetExhausted", "lines", "omittedCharacterCount", "omittedLineCount" },
+                excerpt.GetProperty("required").EnumerateArray().Select(member => member.GetString()).Order());
+            Assert.Equal("array", excerpt.GetProperty("properties").GetProperty("lines").GetProperty("type").GetString());
+        }
+        var omission = ResolveSchemaReference(schema, properties.GetProperty("omission"));
+        Assert.Equal(new[] { "object", "null" }, omission.GetProperty("type")
+            .EnumerateArray().Select(type => type.GetString()));
+        Assert.Contains("originalChars", omission.GetProperty("required").EnumerateArray()
+            .Select(member => member.GetString()));
+        Assert.All(tools.Where(tool => tool.Name != "plc_write"), tool =>
+            Assert.False(tool.ProtocolTool.OutputSchema is { } other && ContainsSchemaProperty(other, "readBack"), tool.Name));
+    }
+
+    private static JsonElement ResolveSchemaReference(JsonElement root, JsonElement schema)
+    {
+        while (schema.TryGetProperty("$ref", out var reference))
+        {
+            Assert.StartsWith("#/", reference.GetString());
+            schema = root;
+            foreach (var segment in reference.GetString()![2..].Split('/'))
+                schema = schema.GetProperty(segment.Replace("~1", "/").Replace("~0", "~"));
+        }
+        return schema;
+    }
+
+    private static bool ContainsSchemaProperty(JsonElement schema, string name)
+        => schema.ValueKind switch
+        {
+            JsonValueKind.Object => (schema.TryGetProperty("properties", out var properties)
+                && properties.TryGetProperty(name, out _))
+                || schema.EnumerateObject().Any(property => ContainsSchemaProperty(property.Value, name)),
+            JsonValueKind.Array => schema.EnumerateArray().Any(value => ContainsSchemaProperty(value, name)),
+            _ => false,
+        };
 
     /// <summary>
     /// The snapshot is the tools/list outputSchema on main. Wrapped tools skip the SDK's legacy-wire

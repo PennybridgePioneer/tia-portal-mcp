@@ -1,7 +1,9 @@
+using TiaMcpServer.Contracts.Paths;
 using Siemens.Engineering;
 using Siemens.Engineering.SW;
 using Siemens.Engineering.SW.ExternalSources;
 using TiaMcpServer.Contracts.Block;
+using TiaMcpServer.Contracts.Plc;
 using TiaMcpServer.Contracts.Worker;
 using TiaMcpServer.OpennessWorker.Openness.Plc;
 using TiaMcpServer.OpennessWorker.Worker;
@@ -15,18 +17,26 @@ public static class BlockImporter
         string blockPath,
         string yamlContent,
         string format,
-        string? expectedContentHash = null)
+        string? expectedContentHash = null,
+        bool deferCompilation = false)
     {
         if (project is null) throw new ArgumentNullException(nameof(project));
         if (yamlContent is null) throw new ArgumentNullException(nameof(yamlContent));
 
+        if (deferCompilation && !string.Equals(format, SourceFormatNames.Source, StringComparison.Ordinal))
+        {
+            throw new WorkerOperationException(
+                WorkerFailureCategories.ValidationError,
+                "Block compilation can only be deferred for source format.");
+        }
+
         if (!string.Equals(format, SourceFormatNames.Xml, StringComparison.Ordinal))
-            return ImportSource(project, blockPath, yamlContent, expectedContentHash);
+            return ImportSource(project, blockPath, yamlContent, expectedContentHash, deferCompilation);
 
         var preflight = BlockImportCoordinator.ExecuteWithPreTargetOutcome(
             () =>
             {
-                var fallbackDocumentName = Path.GetFileName(blockPath) + ".xml";
+                var fallbackDocumentName = WindowsPath.GetFileName(blockPath) + ".xml";
                 var prepared = BlockWritePreflight.PrepareUpdate(
                     blockPath,
                     fallbackDocumentName,
@@ -43,11 +53,16 @@ public static class BlockImporter
                         + "block that is already in the project; it never creates one.");
                 }
 
+                var targetName = existing.Block.Name;
+                CaptureExecutionTarget(existing, targetName);
+
+                // Kept for the companion check: one export serves both checks of this request.
+                var currentExport = BlockExporter.Export(project, blockPath, SourceFormatNames.Xml);
                 PlcWritePreconditions.RequireContentHash(
                     expectedContentHash,
                     SourceFormatNames.Xml,
-                    BlockExporter.Export(project, blockPath, SourceFormatNames.Xml));
-                return new XmlImportPreflight(fallbackDocumentName, prepared);
+                    currentExport);
+                return new XmlImportPreflight(fallbackDocumentName, prepared, existing, targetName, currentExport);
             },
             sourceApplicable: false);
 
@@ -57,7 +72,9 @@ public static class BlockImporter
             (directory, bundle, boundary) => ImportDocuments(
                 project,
                 preflight.Prepared.Address,
-                blockPath,
+                preflight.CurrentExport,
+                preflight.Target,
+                preflight.TargetName,
                 directory,
                 bundle,
                 boundary),
@@ -68,34 +85,35 @@ public static class BlockImporter
                 SourceFormatNames.Xml,
                 preflight.Prepared.Bundle.PrimaryDocumentName,
                 compileAllowed,
+                deferCompilation: false,
                 warnings: null));
     }
 
     private static void ImportDocuments(
         ProjectBase project,
         BlockAddress address,
-        string blockPath,
+        string currentExport,
+        ResolvedBlockTarget expectedTarget,
+        string targetName,
         DirectoryInfo directory,
         ParsedBlockImportBundle bundle,
         BlockImportInvocationBoundary boundary)
     {
-        var target = BlockTargetResolver.ResolveForImport(project, address);
+        ResolvedBlockTarget target;
 
         if (BlockImportRouting.SelectRoute(bundle) == BlockImportRoute.SimaticMl)
         {
             var authoritative = BlockImportRouting.SelectAuthoritativeDocument(bundle);
             if (bundle.Documents.Count > 1)
             {
-                var current = BlockImportBundleParser.Parse(
-                    authoritative.LogicalName,
-                    BlockExporter.Export(project, blockPath, SourceFormatNames.Xml));
                 BlockImportRouting.EnsureOnlyAuthoritativeDocumentChanged(
                     bundle,
-                    current,
+                    currentExport,
                     authoritative.LogicalName);
             }
 
-            var xmlPath = Path.Combine(directory.FullName, authoritative.SafeFileName);
+            var xmlPath = WindowsPath.Combine(directory.FullName, authoritative.SafeFileName);
+            target = RequireCurrentTarget(project, address, expectedTarget, targetName);
             boundary.BeforeSiemensCall();
             target.Group.Blocks.Import(new FileInfo(xmlPath), ImportOptions.Override);
             boundary.AfterSiemensCallReturned();
@@ -103,6 +121,7 @@ public static class BlockImporter
             return;
         }
 
+        target = RequireCurrentTarget(project, address, expectedTarget, targetName);
         boundary.BeforeSiemensCall();
         var result = target.Group.Blocks.ImportFromDocuments(
             directory,
@@ -121,7 +140,8 @@ public static class BlockImporter
         ProjectBase project,
         string blockPath,
         string sourceContent,
-        string? expectedContentHash)
+        string? expectedContentHash,
+        bool deferCompilation)
     {
         var preflight = BlockImportCoordinator.ExecuteWithPreTargetOutcome(
             () =>
@@ -138,6 +158,7 @@ public static class BlockImporter
 
                 var decision = BlockExporter.DecideSourceFormat(target.Block, address);
                 var targetName = target.Block.Name;
+                CaptureExecutionTarget(target, targetName);
                 if (!PlcTypeSourcePreflight.TryReadDeclaredName(
                         sourceContent,
                         SourceFormatNames.Source,
@@ -173,8 +194,9 @@ public static class BlockImporter
         return BlockImportCoordinator.ExecuteSource(
             (boundary, sourceTracker) =>
             {
+                var target = RequireCurrentTarget(project, preflight.Address, preflight.Target, preflight.TargetName);
                 var scope = ExternalSourceScope.Create(
-                    preflight.Target.ExternalSourceGroup,
+                    target.ExternalSourceGroup,
                     preflight.TargetName + preflight.Decision.Extension,
                     sourceContent,
                     sourceTracker);
@@ -182,10 +204,12 @@ public static class BlockImporter
 
                 try
                 {
+                    target = scope.RecheckAfterRegistration(
+                        () => RequireCurrentTarget(project, preflight.Address, preflight.Target, preflight.TargetName));
                     boundary.BeforeSiemensCall();
-                    if (preflight.Target.UserGroup is not null)
+                    if (target.UserGroup is not null)
                     {
-                        generated = scope.Source.GenerateBlocksFromSource(preflight.Target.UserGroup, GenerateBlockOption.None);
+                        generated = scope.Source.GenerateBlocksFromSource(target.UserGroup, GenerateBlockOption.None);
                     }
                     else
                     {
@@ -210,19 +234,72 @@ public static class BlockImporter
                 SourceFormatNames.Source,
                 primaryDocumentName: null,
                 compileAllowed,
+                deferCompilation,
                 warnings));
+    }
+
+    private static ResolvedBlockTarget RequireCurrentTarget(
+        ProjectBase project,
+        BlockAddress address,
+        ResolvedBlockTarget expectedTarget,
+        string targetName)
+    {
+        var current = BlockTargetResolver.ResolveForImport(project, address);
+        if (current.Block is null)
+        {
+            throw new WorkerOperationException(WorkerFailureCategories.TargetNotFound,
+                $"No block exists at '{address.ToDisplayPath()}'. update_block_logic never creates one.");
+        }
+
+        if (!object.Equals(current.Block, expectedTarget.Block)
+            || !object.Equals(current.Group, expectedTarget.Group)
+            || !object.Equals(current.ExternalSourceGroup, expectedTarget.ExternalSourceGroup)
+            || !string.Equals(current.Block.Name, targetName, StringComparison.Ordinal))
+        {
+            throw new WorkerOperationException(WorkerFailureCategories.StateChanged,
+                "The block target or owner changed after its content was checked. Read the current content before retrying.");
+        }
+
+        CaptureExecutionTarget(current, targetName);
+        return current;
+    }
+
+    private static void CaptureExecutionTarget(ResolvedBlockTarget target, string targetName)
+    {
+        if (!PlcWriteExecutionScope.IsEnabled) return;
+        PlcWriteExecutionScope.SetTarget(new PlcWriteExecutionTargetInfo
+        {
+            Kind = "Block",
+            DeviceName = target.DeviceName ?? string.Empty,
+            PlcName = target.PlcName ?? string.Empty,
+            Name = targetName,
+            BlockPath = target.CanonicalGroupPath is null ? null : target.CanonicalGroupPath + "/" + targetName
+        });
     }
 
     private sealed class XmlImportPreflight
     {
-        public XmlImportPreflight(string fallbackDocumentName, BlockUpdatePreflight prepared)
+        public XmlImportPreflight(
+            string fallbackDocumentName,
+            BlockUpdatePreflight prepared,
+            ResolvedBlockTarget target,
+            string targetName,
+            string currentExport)
         {
             FallbackDocumentName = fallbackDocumentName;
             Prepared = prepared;
+            Target = target;
+            TargetName = targetName;
+            CurrentExport = currentExport;
         }
 
         public string FallbackDocumentName { get; }
         public BlockUpdatePreflight Prepared { get; }
+        public ResolvedBlockTarget Target { get; }
+        public string TargetName { get; }
+
+        /// <summary>The export the hash precondition checked; the companion check reuses it.</summary>
+        public string CurrentExport { get; }
     }
 
     private sealed class SourceImportPreflight
@@ -252,10 +329,13 @@ public static class BlockImporter
         string format,
         string? primaryDocumentName,
         bool compileAllowed,
+        bool deferCompilation,
         IReadOnlyList<string>? warnings)
     {
         var compile = compileAllowed
-            ? BlockCompileObservation.Observe(CompileChecker.CompileObserved(
+            ? deferCompilation
+                ? BlockCompileObservation.Deferred()
+                : BlockCompileObservation.Observe(CompileChecker.CompileObserved(
                 project,
                 string.Equals(format, SourceFormatNames.Source, StringComparison.Ordinal)
                     ? address.PlcName

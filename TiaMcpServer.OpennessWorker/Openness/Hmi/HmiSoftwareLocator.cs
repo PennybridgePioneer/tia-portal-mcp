@@ -9,17 +9,17 @@ using TiaMcpServer.OpennessWorker.Worker;
 
 namespace TiaMcpServer.OpennessWorker.Openness.Hmi;
 
-using Project = Siemens.Engineering.Project;
-
 public sealed class DiscoveredHmiSoftware
 {
-    public DiscoveredHmiSoftware(string deviceName, HmiSoftware software)
+    public DiscoveredHmiSoftware(string deviceName, string softwareName, HmiSoftware software)
     {
         DeviceName = deviceName;
+        SoftwareName = softwareName;
         Software = software;
     }
 
     public string DeviceName { get; }
+    public string SoftwareName { get; }
 
     public HmiSoftware Software { get; }
 }
@@ -76,6 +76,9 @@ public static class HmiSoftwareLocator
     /// Unreadable device items fail the call; original Openness exceptions reach the worker boundary for Portal-loss classification.
     /// </summary>
     public static DiscoveredHmiSoftware FindUnique(ProjectBase project, string? hmiName)
+        => FindUnique(project, hmiName, describeClassicDefault: true);
+
+    internal static DiscoveredHmiSoftware FindUnique(ProjectBase project, string? hmiName, bool describeClassicDefault)
     {
         lock (CacheGate)
         {
@@ -102,15 +105,15 @@ public static class HmiSoftwareLocator
                 }
 
                 // Liveness cannot prove uniqueness after another device or software is added or renamed.
-                if (live) return Locate(project, hmiName);
+                if (live) return Locate(project, hmiName, describeClassicDefault);
                 Cache.Remove(hmiName);
             }
 
-            return Locate(project, hmiName);
+            return Locate(project, hmiName, describeClassicDefault);
         }
     }
 
-    private static DiscoveredHmiSoftware Locate(ProjectBase project, string? hmiName)
+    private static DiscoveredHmiSoftware Locate(ProjectBase project, string? hmiName, bool describeClassicDefault)
     {
         Found? match = null;
         Found? classicSeen = null;
@@ -135,7 +138,7 @@ public static class HmiSoftwareLocator
             match = found;
         }
 
-        if (match is null && classicSeen is not null && hmiName is null)
+        if (describeClassicDefault && match is null && classicSeen is not null && hmiName is null)
         {
             throw new WorkerOperationException(
                 WorkerFailureCategories.TargetKindUnsupported,
@@ -161,7 +164,7 @@ public static class HmiSoftwareLocator
             Cache[hmiName] = match;
         }
 
-        return new DiscoveredHmiSoftware(match.DeviceName, unified);
+        return new DiscoveredHmiSoftware(match.DeviceName, match.SoftwareName, unified);
     }
 
     /// <summary>

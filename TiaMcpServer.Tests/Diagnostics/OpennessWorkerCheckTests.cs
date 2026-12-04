@@ -1,11 +1,42 @@
-using TiaMcpServer.Diagnostics;
 using TiaMcpServer.Diagnostics.Checks;
+using TiaMcpServer.Diagnostics;
+using TiaMcpServer.Tests.TestSupport;
+using TiaMcpServer.Worker;
 using Xunit;
 
 namespace TiaMcpServer.Tests.Diagnostics;
 
 public class OpennessWorkerCheckTests
 {
+    [Theory]
+    [InlineData(@"C:\Projects\Line.ap20", "V20", "TiaMcpServer.OpennessWorker.V20.exe")]
+    [InlineData(@"C:\Projects\Line.amc20", "V20", "TiaMcpServer.OpennessWorker.V20.exe")]
+    [InlineData(@"C:\Projects\Line.ap21", "V21", "TiaMcpServer.OpennessWorker.exe")]
+    [InlineData(@"C:\Projects\Line.amc21", "V21", "TiaMcpServer.OpennessWorker.exe")]
+    public void WorkerLocator_SelectsVersionedNet48Layout(string projectPath, string version, string executable)
+    {
+        var root = Path.Combine(Path.GetTempPath(), "worker-locator-" + Guid.NewGuid().ToString("N"));
+        var expected = Path.Combine(root, "openness-worker", version, "net48", executable);
+        var fileSystem = new FakeFileSystemService();
+        fileSystem.AddFile(expected);
+
+        var result = OpennessWorkerLocator.Locate(root, fileSystem, projectPath);
+
+        Assert.True(result.Found);
+        Assert.Equal(expected, result.SelectedPath);
+    }
+
+    [Fact]
+    public void WorkerLocator_DoesNotChooseAnotherVersionOrGuessWithoutProject()
+    {
+        var root = Path.Combine(Path.GetTempPath(), "worker-locator-" + Guid.NewGuid().ToString("N"));
+        var fileSystem = new FakeFileSystemService();
+        fileSystem.AddFile(Path.Combine(root, "openness-worker", "V21", "net48", "TiaMcpServer.OpennessWorker.exe"));
+
+        Assert.False(OpennessWorkerLocator.Locate(root, fileSystem, @"C:\Projects\Line.ap20").Found);
+        Assert.False(OpennessWorkerLocator.Locate(root, fileSystem).Found);
+    }
+
     private static readonly string[] RequiredCompanionFiles =
     {
         "TiaMcpServer.OpennessWorker.exe.config",
@@ -131,9 +162,6 @@ public class OpennessWorkerCheckTests
                 dependency!,
                 OpennessWorkerCheck.RequiredCompanionFiles,
                 StringComparer.OrdinalIgnoreCase));
-        Assert.Contains(
-            "TiaMcpServer.OpennessWorker.exe.config",
-            OpennessWorkerCheck.RequiredCompanionFiles);
         Assert.DoesNotContain(
             OpennessWorkerCheck.RequiredCompanionFiles,
             file => file.EndsWith("runtimeconfig.json", StringComparison.OrdinalIgnoreCase));
@@ -161,9 +189,7 @@ public class OpennessWorkerCheckTests
 
     private static string FindBuiltWorkerOutput()
     {
-        var repositoryRoot = Path.GetFullPath(Path.Combine(
-            AppContext.BaseDirectory,
-            "..", "..", "..", ".."));
+        var repositoryRoot = RepositoryFiles.Root;
         var configuration = new DirectoryInfo(AppContext.BaseDirectory).Parent?.Name;
         Assert.False(string.IsNullOrEmpty(configuration), "Test build configuration could not be determined.");
 
@@ -178,5 +204,4 @@ public class OpennessWorkerCheckTests
             $"No built net48 output found under {outputDir}. Build TiaMcpServer.OpennessWorker before running this test.");
         return outputDir;
     }
-
 }
