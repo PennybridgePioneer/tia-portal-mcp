@@ -135,26 +135,42 @@ public static class OpennessWorkerLocator
     }
 
     public static string LocateOrThrow(string baseDirectory, IFileSystemService fileSystem, string? projectPath = null)
+        => LocateOrThrow(baseDirectory, fileSystem, projectPath, null);
+
+    internal static string? VersionConflict(string? projectPath, string? workerVersion)
     {
-        if (!TrySelectWorkerVersion(projectPath, out var workerVersion))
+        if (workerVersion is not null && TrySelectWorkerVersion(projectPath, out var pathVersion)
+            && !string.Equals(pathVersion, workerVersion, StringComparison.OrdinalIgnoreCase))
+            return $"Project path requires {pathVersion}, but --worker-version specifies {workerVersion}.";
+        return null;
+    }
+
+    internal static string LocateOrThrow(string baseDirectory, IFileSystemService fileSystem, string? projectPath, string? workerVersion)
+    {
+        if (VersionConflict(projectPath, workerVersion) is { } conflict)
+            throw new ArgumentException(conflict);
+
+        if (workerVersion is not null && workerVersion is not (WorkerV20FolderName or WorkerV21VersionName))
+            throw new ArgumentException("Worker version must be V20 or V21.", nameof(workerVersion));
+
+        if (workerVersion is null && !TrySelectWorkerVersion(projectPath, out workerVersion))
         {
             throw new InvalidOperationException(
                 "TIA worker version could not be determined. " +
                 "Provide an absolute .ap20/.amc20 or .ap21/.amc21 path " +
                 "(for example via bind_project or configured project path), " +
-                "or set an explicit worker version override (V20/V21).");
+                "or set --worker-version V20 or --worker-version V21.");
         }
 
-        var result = Locate(baseDirectory, fileSystem, projectPath);
-        if (result.Found)
-        {
-            return result.SelectedPath!;
-        }
+        var candidates = BuildCandidates(baseDirectory, fileSystem, workerVersion!);
+        var selected = candidates.FirstOrDefault(c => c.Exists);
+        if (selected is not null)
+            return selected.Path;
 
-        var executableName = SelectWorkerExecutableName(workerVersion);
-        var inspected = string.Join("; ", result.Candidates.Select(c => c.Path));
+        var executableName = SelectWorkerExecutableName(workerVersion!);
+        var inspected = string.Join("; ", candidates.Select(c => c.Path));
         throw new FileNotFoundException(
             $"TIA Openness worker executable for {workerVersion} was not found. Inspected: {inspected}",
-            result.Candidates.FirstOrDefault()?.Path ?? executableName);
+            candidates.FirstOrDefault()?.Path ?? executableName);
     }
 }

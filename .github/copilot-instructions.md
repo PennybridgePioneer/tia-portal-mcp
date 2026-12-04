@@ -18,6 +18,7 @@ This solution contains projects targeting .NET 10 and .NET Framework 4.8.
 - For shared libraries, verify compatibility with every consuming target framework.
 - Do not assume .NET 10 and .NET Framework 4.8 can directly reference each other's application assemblies.
 - Consider .NET Standard 2.0 for shared libraries when appropriate.
+- Der MCP-Server soll universell für unterschiedliche TIA-Projekte nutzbar sein; keinen festen Projektpfad in der Konfiguration voraussetzen.
 
 ## Coding
 - Follow existing naming conventions and code style.

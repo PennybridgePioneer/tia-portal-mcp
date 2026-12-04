@@ -156,6 +156,8 @@ public partial class OpennessWorkerClient
         if (assertedPath is not null && Cli.ConfiguredProjectPath.Validate(assertedPath) is { } invalidPath)
             return Fail(WorkerCallResult.Fail(WorkerFailureCategories.ValidationError,
                 $"projectPath {invalidPath}"), true);
+        if (OpennessWorkerLocator.VersionConflict(assertedPath, _workerVersion) is { } versionConflict)
+            return Fail(WorkerCallResult.Fail(WorkerFailureCategories.ValidationError, versionConflict), true);
         var step = ProjectBindingDecision.Decide(before, projectPath, forceRebind, portalProcessId);
         if (step is BindingStep.Reject reject)
             return Fail(WorkerCallResult.Fail(reject.Category, reject.Message), true);
@@ -198,6 +200,8 @@ public partial class OpennessWorkerClient
             || (select.Path is not null && !string.Equals(identityPath, select.Path, StringComparison.OrdinalIgnoreCase))
             || (select.PortalProcessId is not null && result.SessionIdentity!.PortalProcessId != select.PortalProcessId))
             return Fail(WorkerCallResult.Fail(WorkerFailureCategories.PostconditionFailed, "The worker did not stamp the complete selected project identity."));
+        if (OpennessWorkerLocator.VersionConflict(identityPath, _workerVersion) is { } selectedConflict)
+            return Fail(WorkerCallResult.Fail(WorkerFailureCategories.ValidationError, selectedConflict));
         if (!_projectSessionBinding.TryAdoptVerified(before, result.SessionIdentity, out var error))
             return Fail(WorkerCallResult.Fail(WorkerFailureCategories.BindingConflict, error!));
         invalidationTarget = BindingSnapshot;

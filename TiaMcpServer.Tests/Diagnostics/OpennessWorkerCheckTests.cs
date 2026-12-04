@@ -37,6 +37,38 @@ public class OpennessWorkerCheckTests
         Assert.False(OpennessWorkerLocator.Locate(root, fileSystem).Found);
     }
 
+    [Theory]
+    [InlineData("V20", "TiaMcpServer.OpennessWorker.V20.exe")]
+    [InlineData("V21", "TiaMcpServer.OpennessWorker.exe")]
+    public void WorkerLocator_OverrideSelectsVersionWithoutProject(string version, string executable)
+    {
+        var root = Path.Combine(Path.GetTempPath(), "worker-locator-" + Guid.NewGuid().ToString("N"));
+        var expected = Path.Combine(root, "openness-worker", version, "net48", executable);
+        var fileSystem = new FakeFileSystemService();
+        fileSystem.AddFile(expected);
+
+        Assert.Equal(expected, OpennessWorkerLocator.LocateOrThrow(root, fileSystem, null, version));
+    }
+
+    [Theory]
+    [InlineData(@"C:\Projects\Line.ap21", "V20")]
+    [InlineData(@"C:\Projects\Local.amc20", "V21")]
+    public void WorkerLocator_RejectsConflictingProjectVersion(string projectPath, string version)
+    {
+        var error = Assert.Throws<ArgumentException>(() => OpennessWorkerLocator.LocateOrThrow(
+            Path.GetTempPath(), new FakeFileSystemService(), projectPath, version));
+        Assert.Contains("--worker-version", error.Message);
+    }
+
+    [Fact]
+    public void WorkerLocator_OverrideNeverFallsBackToAnotherVersion()
+    {
+        var root = Path.Combine(Path.GetTempPath(), "worker-locator-" + Guid.NewGuid().ToString("N"));
+        var fileSystem = new FakeFileSystemService();
+        fileSystem.AddFile(Path.Combine(root, "openness-worker", "V21", "net48", "TiaMcpServer.OpennessWorker.exe"));
+        Assert.Throws<FileNotFoundException>(() => OpennessWorkerLocator.LocateOrThrow(root, fileSystem, null, "V20"));
+    }
+
     private static readonly string[] RequiredCompanionFiles =
     {
         "TiaMcpServer.OpennessWorker.exe.config",

@@ -30,6 +30,25 @@ Configure your MCP client to launch the tool command:
 }
 ```
 
+To select a worker before a project path is known, set the optional startup argument
+`--worker-version V20` or `--worker-version V21`. For example:
+
+```json
+{
+  "mcpServers": {
+    "tia-portal": {
+      "command": "tia-mcp",
+      "args": ["--access-mode", "read-write", "--worker-version", "V20"]
+    }
+  }
+}
+```
+
+This selects the worker version, not a fixed project. The project still needs to be bound.
+With an override, paths for the other version are rejected; restart the server to change or
+remove the override. Without it, the worker is selected from the `.ap20`/`.amc20` or
+`.ap21`/`.amc21` project path; calls without a known version cannot start a worker.
+
 Without explicit access arguments the server starts in `read-write` with twenty-one tools: edits,
 compilation, and all six lifecycle tools. Each actual lifecycle call asks once through form
 elicitation `accept` with boolean `confirm:true`, even with no guards or only info guards. A client

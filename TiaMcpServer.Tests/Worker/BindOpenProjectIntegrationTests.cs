@@ -77,6 +77,36 @@ public sealed class BindOpenProjectIntegrationTests
         Success(result, ProjectBindingTransitions.Bound); Assert.Single(result.Portals);
         Assert.Equal(new[] { "list_tia_portal_processes", "select_portal_project", "get_project_status" }, f.Methods());
     }
+
+    [Fact]
+    public async Task ConflictingOverrideRejectsBindingBeforeStartingWorker()
+    {
+        var binding = new ProjectSessionBinding(null);
+        using var client = new OpennessWorkerClient(binding, null, null, null, null, "V20");
+
+        var result = await client.BindOpenProjectAsync(A, false);
+
+        Assert.True(result.IsRejection);
+        Assert.Equal(WorkerFailureCategories.ValidationError, result.Failure?.FailureCategory);
+        Assert.Equal(ProjectBindingSnapshot.UnboundState, result.After.State);
+        Assert.Contains("--worker-version", result.Failure!.Error);
+    }
+
+    [Fact]
+    public async Task OverrideAllowsBindingWithoutConfiguredProjectPath()
+    {
+        const string projectPath = "C:/Projects/A.ap20";
+        using var portals = new FakeWorkerPortals(new FakeWorkerPortals.Entry(42, projectPath));
+        using var ui = new FakeWorkerUiOpenProject(projectPath);
+        var binding = new ProjectSessionBinding(null);
+        using var client = new OpennessWorkerClient(binding, null, FakeWorkerLocator.Locate(),
+            TimeSpan.FromSeconds(5), new OperationAccessPolicy(McpAccessMode.ReadOnly), "V20");
+
+        var result = await client.BindOpenProjectAsync(null, false);
+
+        Success(result, ProjectBindingTransitions.Bound);
+        Assert.Equal(@"C:\Projects\A.ap20", result.Project!.Path, ignoreCase: true);
+    }
     [Fact]
     public async Task Unbound_SeveralPortals_AmbiguousWithPortals()
     {

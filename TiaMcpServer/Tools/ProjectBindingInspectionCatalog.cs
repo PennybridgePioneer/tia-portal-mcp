@@ -36,11 +36,11 @@ internal static class ProjectBindingInspectionCatalog
                 && force.ValueKind is not (JsonValueKind.True or JsonValueKind.False or JsonValueKind.Null)) return false;
             if (arguments.TryGetValue("portalProcessId", out var bindProcess)
                 && (bindProcess.ValueKind != JsonValueKind.Number || !bindProcess.TryGetInt32(out var id) || id <= 0)) return false;
-            if (!arguments.TryGetValue("projectPath", out var path) || path.ValueKind == JsonValueKind.Null) return true;
-            return path.ValueKind == JsonValueKind.String && WindowsPath.IsPathFullyQualified(path.GetString()!)
-                && WindowsPath.GetExtension(path.GetString()) is { } extension
-                && (string.Equals(extension, ".ap21", StringComparison.OrdinalIgnoreCase)
-                    || string.Equals(extension, ".amc21", StringComparison.OrdinalIgnoreCase));
+            if (!arguments.TryGetValue("projectPath", out var path) || path.ValueKind == JsonValueKind.Null)
+                return true;
+
+            return path.ValueKind == JsonValueKind.String
+                && TiaMcpServer.Cli.ConfiguredProjectPath.Validate(path.GetString()) is null;
         }
         if (action == "list_portals") return arguments.Keys.All(key => key == "action");
         if (!IsInventory(action)) return false;

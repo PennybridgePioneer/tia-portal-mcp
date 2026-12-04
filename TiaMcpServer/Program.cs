@@ -52,6 +52,12 @@ namespace TiaMcpServer
 
             var accessMode = accessModeResult.Mode;
             var accessPolicy = new OperationAccessPolicy(accessMode);
+            var workerVersion = WorkerVersionParser.Parse(args);
+            if (!workerVersion.IsValid)
+            {
+                Console.Error.WriteLine($"Error: {workerVersion.Error}");
+                return 1;
+            }
             if (!TryResolveStartupProjectPath(args, out var startupProjectPath, out var projectPathError))
             {
                 Console.Error.WriteLine($"Error: {projectPathError}");
@@ -98,8 +104,10 @@ namespace TiaMcpServer
             builder.Services.AddSingleton(sp => new OpennessWorkerClient(
                 sp.GetRequiredService<ProjectSessionBinding>(),
                 sp.GetRequiredService<ILogger<OpennessWorkerClient>>(),
+                workerExecutablePath: null,
                 requestTimeout: workerTimeout.Timeout,
-                accessPolicy: sp.GetRequiredService<OperationAccessPolicy>()));
+                accessPolicy: sp.GetRequiredService<OperationAccessPolicy>(),
+                workerVersion: workerVersion.Version));
             builder.Services.AddSingleton(sp => new WriteExecution(
                 new OpennessWriteBindingGate(sp.GetRequiredService<OpennessWorkerClient>()),
                 new JsonlWriteAuditSink(), WriteGuardRegistration.ProductionCatalog(), TimeProvider.System));

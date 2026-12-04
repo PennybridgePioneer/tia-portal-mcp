@@ -175,6 +175,10 @@ public partial class OpennessWorkerClient
             return denial with { DispatchState = WorkerDispatchState.NotSent };
         }
 
+        if (OpennessWorkerLocator.VersionConflict(request.ProjectPath ?? BindingSnapshot.ProjectPath, _workerVersion) is { } versionConflict)
+            return WorkerCallResult.Fail(WorkerFailureCategories.ValidationError, versionConflict)
+                with { DispatchState = WorkerDispatchState.NotSent };
+
         var capabilityOperation = ProjectCapabilityCatalog.OperationFor(request.Method);
         var verified = BindingSnapshot;
         if (capabilityOperation is not null && verified.IsVerified && verified.Context is { } projectContext
@@ -326,7 +330,7 @@ public partial class OpennessWorkerClient
                 return _transport;
 
             var projectPath = request.ProjectPath ?? BindingSnapshot.ProjectPath;
-            var workerPath = _workerExecutablePathOverride ?? LocateWorkerExecutable(projectPath);
+            var workerPath = _workerExecutablePathOverride ?? LocateWorkerExecutable(projectPath, _workerVersion);
             var workerArgs = $"--access-mode {McpAccessModeNames.ToName(_accessPolicy.Mode)}";
             if (_transport is null || !string.Equals(_transportWorkerPath, workerPath, StringComparison.OrdinalIgnoreCase))
             {
@@ -388,6 +392,6 @@ public partial class OpennessWorkerClient
             + WarningTruncationTrailer;
     }
 
-    private static string LocateWorkerExecutable(string? projectPath)
-        => OpennessWorkerLocator.LocateOrThrow(AppContext.BaseDirectory, FileSystemService.Instance, projectPath);
+    private static string LocateWorkerExecutable(string? projectPath, string? workerVersion)
+        => OpennessWorkerLocator.LocateOrThrow(AppContext.BaseDirectory, FileSystemService.Instance, projectPath, workerVersion);
 }

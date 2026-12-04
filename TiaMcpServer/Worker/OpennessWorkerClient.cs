@@ -13,6 +13,7 @@ public partial class OpennessWorkerClient : IDisposable
     private readonly ProjectSessionBinding _projectSessionBinding;
     private readonly ILogger<OpennessWorkerClient>? _logger;
     private readonly string? _workerExecutablePathOverride;
+    private readonly string? _workerVersion;
     private readonly TimeSpan _requestTimeout;
     private readonly Safety.OperationAccessPolicy _accessPolicy;
     private readonly object _transportLock = new();
@@ -30,10 +31,22 @@ public partial class OpennessWorkerClient : IDisposable
         string? workerExecutablePath = null,
         TimeSpan? requestTimeout = null,
         Safety.OperationAccessPolicy? accessPolicy = null)
+        : this(projectSessionBinding, logger, workerExecutablePath, requestTimeout, accessPolicy, null)
+    {
+    }
+
+    public OpennessWorkerClient(
+        ProjectSessionBinding projectSessionBinding,
+        ILogger<OpennessWorkerClient>? logger,
+        string? workerExecutablePath,
+        TimeSpan? requestTimeout,
+        Safety.OperationAccessPolicy? accessPolicy,
+        string? workerVersion)
     {
         _projectSessionBinding = projectSessionBinding;
         _logger = logger;
         _workerExecutablePathOverride = workerExecutablePath;
+        _workerVersion = workerVersion;
         _requestTimeout = requestTimeout ?? DefaultRequestTimeout;
         _accessPolicy = accessPolicy ?? new Safety.OperationAccessPolicy(McpAccessMode.ReadOnly);
     }
